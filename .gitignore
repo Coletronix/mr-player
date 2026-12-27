@@ -1,0 +1,5 @@
+/target
+/dist
+*.iso
+*.mkv
+.DS_Store

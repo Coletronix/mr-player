@@ -1,0 +1,370 @@
+//! Scanning Mr. Ripper game folders, reading `game.json`, and loading game icons.
+use crate::config::{LauncherSettings, mr_ripper_data_dir};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// Mirrors `mrr_core::GamePlatform` from Mr. Ripper.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GamePlatform {
+    WindowsPc,
+    DosPc,
+    PlayStation,
+    PlayStation2,
+    Psp,
+    GameCube,
+    Wii,
+    #[default]
+    Generic,
+}
+
+impl GamePlatform {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WindowsPc => "Windows PC",
+            Self::DosPc => "DOS PC",
+            Self::PlayStation => "PlayStation",
+            Self::PlayStation2 => "PlayStation 2",
+            Self::Psp => "PSP",
+            Self::GameCube => "GameCube",
+            Self::Wii => "Wii",
+            Self::Generic => "ROM Disc",
+        }
+    }
+
+    pub fn is_console(self) -> bool {
+        matches!(self, Self::PlayStation | Self::PlayStation2 | Self::Psp | Self::GameCube | Self::Wii)
+    }
+
+    pub fn emulator_hint(self) -> &'static str {
+        match self {
+            Self::WindowsPc => "Wine / native Windows + Gamescope, vkBasalt & MangoHud",
+            Self::DosPc => "DOSBox-Staging / DOSBox-X / DOSBox with CRT shaders & scaling",
+            Self::PlayStation => "DuckStation or RetroArch with resolution upscaling",
+            Self::PlayStation2 => "PCSX2 or RetroArch with HD upscaling & widescreen",
+            Self::Psp => "PPSSPP or RetroArch with texture & render scaling",
+            Self::GameCube | Self::Wii => "Dolphin with EFB upscaling, MSAA & anisotropic filtering",
+            Self::Generic => "Portable disc launcher",
+        }
+    }
+}
+
+/// Manifest written by Mr. Ripper into `<game_dir>/game.json`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GameManifest {
+    pub title: String,
+    pub slug: String,
+    pub platform: GamePlatform,
+    pub volume_label: String,
+    pub iso_file: String,
+    pub disc_dir: Option<String>,
+    pub autorun: Option<String>,
+    pub installer: Option<String>,
+    pub executable: Option<String>,
+    pub win_compat: String,
+    pub has_audio_tracks: bool,
+}
+
+/// A discovered game in one of the library folders.
+#[derive(Clone, Debug)]
+pub struct GameEntry {
+    pub dir: PathBuf,
+    pub manifest: GameManifest,
+    pub icon_path: Option<PathBuf>,
+    pub iso_path: Option<PathBuf>,
+    pub has_disc_dir: bool,
+    pub size_bytes: u64,
+    pub wine_prefix: Option<PathBuf>,
+    pub installed_exe: Option<String>,
+    pub demo: bool,
+}
+
+impl GameEntry {
+    pub fn title(&self) -> &str {
+        if self.manifest.title.is_empty() {
+            self.dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Untitled Game")
+        } else {
+            &self.manifest.title
+        }
+    }
+
+    pub fn slug(&self) -> &str {
+        &self.manifest.slug
+    }
+
+    /// Best path where this game's Wine prefix / save files live.
+    pub fn save_root(&self) -> Option<PathBuf> {
+        match self.manifest.platform {
+            GamePlatform::WindowsPc | GamePlatform::Generic => {
+                if let Some(prefix) = &self.wine_prefix {
+                    let drive_c = prefix.join("drive_c");
+                    if drive_c.is_dir() {
+                        return Some(drive_c);
+                    }
+                    return Some(prefix.clone());
+                }
+                let portable = self.dir.join(".wine-prefix");
+                if portable.is_dir() {
+                    return Some(portable);
+                }
+                None
+            }
+            GamePlatform::DosPc => {
+                let dos = self.dir.join("dos-drive");
+                if dos.is_dir() { Some(dos) } else { Some(self.dir.clone()) }
+            }
+            _ => {
+                let saves = self.dir.join("saves");
+                if saves.is_dir() { Some(saves) } else { None }
+            }
+        }
+    }
+}
+
+/// Scans all configured library folders for Mr. Ripper games.
+pub fn scan_library(settings: &LauncherSettings) -> Vec<GameEntry> {
+    let mut games = Vec::new();
+    let mut seen_dirs = std::collections::BTreeSet::new();
+
+    for root in settings.library_dirs() {
+        if !root.is_dir() {
+            continue;
+        }
+        // If the user added a single game folder directly, support that too.
+        if root.join("game.json").is_file() {
+            if let Some(entry) = load_game_dir(&root) {
+                if seen_dirs.insert(entry.dir.clone()) {
+                    games.push(entry);
+                }
+            }
+            continue;
+        }
+        let Ok(read_dir) = std::fs::read_dir(&root) else { continue };
+        for item in read_dir.flatten() {
+            let path = item.path();
+            if !path.is_dir() {
+                continue;
+            }
+            // Skip hidden folders like `.Trash-1000`
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with('.'))
+            {
+                continue;
+            }
+            if let Some(entry) = load_game_dir(&path) {
+                if seen_dirs.insert(entry.dir.clone()) {
+                    games.push(entry);
+                }
+            }
+        }
+    }
+
+    games.sort_by(|a, b| a.title().to_ascii_lowercase().cmp(&b.title().to_ascii_lowercase()));
+    games
+}
+
+/// Loads a single Mr. Ripper game folder (with `game.json`, or fallback detection).
+pub fn load_game_dir(dir: &Path) -> Option<GameEntry> {
+    let manifest_path = dir.join("game.json");
+    let manifest = if manifest_path.is_file() {
+        let bytes = std::fs::read(&manifest_path).ok()?;
+        let mut m: GameManifest = serde_json::from_slice(&bytes).ok()?;
+        if m.title.trim().is_empty() {
+            m.title = folder_title(dir);
+        }
+        if m.slug.trim().is_empty() {
+            m.slug = slugify(&m.title);
+        }
+        m
+    } else {
+        // Fallback: recognize folders that hold a Mr. Ripper play.sh or ISO disc image.
+        let iso = find_disc_image(dir);
+        let has_play = dir.join("play.sh").is_file() || dir.join("Play.ps1").is_file();
+        if iso.is_none() && !has_play {
+            return None;
+        }
+        let title = folder_title(dir);
+        let slug = slugify(&title);
+        let platform = if dir.join("dosbox.conf").is_file() {
+            GamePlatform::DosPc
+        } else {
+            GamePlatform::WindowsPc
+        };
+        GameManifest {
+            title,
+            slug,
+            platform,
+            iso_file: iso
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            disc_dir: dir.join("disc").is_dir().then(|| "disc".into()),
+            ..Default::default()
+        }
+    };
+
+    let icon_path = ["icon.png", "icon.ico", "cover.png", "cover.jpg"]
+        .iter()
+        .map(|name| dir.join(name))
+        .find(|p| p.is_file());
+
+    let iso_path = if !manifest.iso_file.is_empty() && dir.join(&manifest.iso_file).is_file() {
+        Some(dir.join(&manifest.iso_file))
+    } else {
+        find_disc_image(dir)
+    };
+
+    let has_disc_dir = dir.join(manifest.disc_dir.as_deref().unwrap_or("disc")).is_dir();
+    let (wine_prefix, installed_exe) = find_wine_state(dir, &manifest.slug);
+    let size_bytes = folder_size(dir, 0);
+
+    Some(GameEntry {
+        dir: dir.to_path_buf(),
+        manifest,
+        icon_path,
+        iso_path,
+        has_disc_dir,
+        size_bytes,
+        wine_prefix,
+        installed_exe,
+        demo: false,
+    })
+}
+
+fn find_wine_state(dir: &Path, slug: &str) -> (Option<PathBuf>, Option<String>) {
+    let portable = dir.join(".wine-prefix");
+    let shared_root = mr_ripper_data_dir().join("games").join(slug);
+    let shared_prefix = shared_root.join("prefix");
+
+    let (prefix, record_roots): (Option<PathBuf>, Vec<PathBuf>) = if portable.is_dir() {
+        (Some(portable.clone()), vec![portable, shared_root])
+    } else if shared_prefix.is_dir() {
+        (Some(shared_prefix), vec![shared_root])
+    } else {
+        (None, vec![shared_root])
+    };
+
+    let mut exe = None;
+    for root in record_roots {
+        for name in ["mrr_launch_rel.txt", "launch_exe.txt"] {
+            let p = root.join(name);
+            if let Ok(text) = std::fs::read_to_string(&p) {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    exe = Some(trimmed.to_owned());
+                    break;
+                }
+            }
+        }
+        if exe.is_some() {
+            break;
+        }
+    }
+
+    (prefix, exe)
+}
+
+fn find_disc_image(dir: &Path) -> Option<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return None };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let lower = p
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(lower.as_str(), "iso" | "chd" | "cue" | "bin" | "rvz" | "gcm" | "wbfs" | "cso") {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn folder_title(dir: &Path) -> String {
+    dir.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Game".into())
+}
+
+pub fn slugify(name: &str) -> String {
+    let mut out = String::new();
+    let mut dash = false;
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+            dash = false;
+        } else if !out.is_empty() && !dash {
+            out.push('-');
+            dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() { "game".into() } else { trimmed.to_owned() }
+}
+
+/// Computes directory size while skipping symlinks and capping recursion depth.
+pub fn folder_size(dir: &Path, depth: usize) -> u64 {
+    if depth > 6 {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() {
+            total = total.saturating_add(meta.len());
+        } else if meta.is_dir() {
+            // Skip Wine dosdevices symlink tree
+            if entry.file_name() == "dosdevices" {
+                continue;
+            }
+            total = total.saturating_add(folder_size(&entry.path(), depth + 1));
+        }
+    }
+    total
+}
+
+/// Loads a game icon (`.png`, `.jpg`, or `.ico`) into an `egui::ColorImage`.
+pub fn load_icon_image(path: &Path) -> Option<eframe::egui::ColorImage> {
+    let bytes = std::fs::read(path).ok()?;
+    let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    Some(eframe::egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_mr_ripper_manifest() {
+        let raw = r#"{
+            "title": "LEGO Island 2",
+            "slug": "lego-island-2",
+            "platform": "WindowsPc",
+            "volume_label": "LEGO Island 2",
+            "iso_file": "LEGO Island 2.iso",
+            "disc_dir": "disc",
+            "autorun": "browse.exe",
+            "installer": "LEGO Island 2/Setup.exe",
+            "executable": null,
+            "win_compat": "win98",
+            "has_audio_tracks": false
+        }"#;
+        let m: GameManifest = serde_json::from_str(raw).unwrap();
+        assert_eq!(m.title, "LEGO Island 2");
+        assert_eq!(m.platform, GamePlatform::WindowsPc);
+        assert_eq!(m.win_compat, "win98");
+    }
+}
