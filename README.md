@@ -1,28 +1,49 @@
 # Mr. Player
 
-A game launcher for games ripped with **Mr. Ripper**, built in Rust with the same `egui` interface, themes, typography, and design language.
+A game launcher for games ripped with **Mr. Ripper**, built in Rust with the same `egui` interface, themes, typography, and design language. Runs natively on **Windows 11** and **Linux**.
 
 ## Features
 
-- **Automatic Mr. Ripper integration**: Reads Mr. Ripper's `settings.json` (`games_dir`) and `window.json` (theme, accent, and zoom) automatically, plus lets you add extra game folders.
+- **Automatic Mr. Ripper integration**: Reads Mr. Ripper's `settings.json` (`games_dir`) and `window.json` (theme, accent, and zoom) automatically on both Windows 11 and Linux, plus supports extra game folders and drag-and-drop.
 - **Emulator-style upscaling & display controls**:
-  - Gamescope integration with AMD FSR 1.0, NVIDIA NIS, Integer scaling, Crisp Pixel (Nearest), and Linear scaling + FSR sharpness control.
-  - Custom internal & output resolutions, 1x–6x resolution scaling, aspect ratio lock (Auto, 4:3, 16:9, 16:10, Stretch), Fullscreen / Borderless / Windowed modes, VSync, and FPS cap.
-  - Wine virtual desktop fallback when Gamescope is not installed.
-- **Graphics, shaders & performance**:
-  - Post-processing shader presets (CRT Scanlines, CRT Aperture, Sharp Pixels, Smooth CAS, Retro Warmth) via vkBasalt and DOSBox shaders.
-  - Anti-aliasing (FXAA, SMAA, MSAA 2x–8x) and Anisotropic Filtering (2x–16x).
-  - MangoHud performance overlay (FPS, Compact, Full), Feral GameMode, ESYNC/FSYNC, and Wine compatibility tweaks (Win98/XP/7/10, DRI3 fix, DirectShow/Quartz video toggle).
+  - **Windows 11:** Native ISO mounting via Mr. Ripper's `Play.ps1`, Windows compatibility shims (`WIN98`, `WINXPSP3`, `WIN7RTM`, `HIGHDPIAWARE`), automatic **dgVoodoo 2** configuration for forced 1080p/1440p/4K resolution, MSAA, anisotropic filtering, and VSync on classic DirectX 1–9 games, plus **Magpie** detection.
+  - **Linux:** **Gamescope** integration with AMD FSR 1.0, NVIDIA NIS, Integer, Nearest, and Linear scaling + FSR sharpness control, **vkBasalt** shaders, **MangoHud** FPS/frametime overlay, Feral GameMode, and direct Wine prefix launching with automatic CD-ROM drive symlinks.
+  - **DOS & Consoles (Windows 11 & Linux):** Auto-detects DOSBox-Staging/DOSBox-X/DOSBox (with CRT shaders, aspect correction, and CPU cycles), DuckStation, PCSX2, PPSSPP, Dolphin (with CLI EFB upscaling, MSAA, AF, and widescreen hack), and RetroArch.
 - **Save snapshots, screenshots & playtime tracking**:
-  - Take labeled save snapshots of any game's Wine prefix / DOS drive / saves and restore them anytime (with an automatic safety backup before restoring).
-  - Capture and browse per-game screenshots with a built-in gallery and lightbox viewer.
+  - Take labeled save snapshots of any game and restore them anytime (with an automatic safety backup before restoring).
+  - Built-in screenshot capture (native Windows 11 `.NET` screen capture or Linux screenshot tools) and thumbnail gallery with lightbox viewer.
   - Automatic session playtime tracking, last-played timestamps, and favorites.
-- **Multi-platform support**: Launches Windows PC (Wine / native), DOS PC (DOSBox / DOSBox-Staging / DOSBox-X), and console ROM discs (DuckStation, PCSX2, PPSSPP, Dolphin, RetroArch).
 
-## Building & Running
+## Running on Windows 11
+
+### Option A: Download from GitHub Actions
+Every push to `main` builds a ready-to-run `mr-player-windows-x86_64.zip` artifact in the **Actions** tab (with the embedded app icon). Unzip and run `mr-player.exe`.
+
+### Option B: Build from Source on Windows 11
+Install [Rust (rustup)](https://rustup.rs) (with the Visual Studio C++ Build Tools), then:
+
+```powershell
+git clone https://github.com/connortmaker-svg/mr-player.git
+cd mr-player
+cargo build --release
+.\target\release\mr-player.exe
+```
+
+Optional Windows 11 enhancements (auto-detected in **Settings → Tools**):
+- **dgVoodoo 2** — extract to `C:\dgVoodoo2` for forced HD resolution, MSAA, and 16x AF on classic DirectX 1–9 games.
+- **Magpie** (`winget install Blinue.Magpie`) — window-level FSR/NIS/integer/CRT upscaling.
+- **DOSBox-Staging** (`winget install DOSBox-Staging.DOSBox-Staging`), **Dolphin**, **PPSSPP**, **PCSX2**, **DuckStation**, **RetroArch**.
+
+## Running on Linux
 
 ```bash
 cargo run --release                  # launch with your Mr. Ripper library
-cargo run --release -- --demo        # try the UI with sample games
+cargo run --release -- --demo        # preview the UI with sample games
 cargo test
+```
+
+Optional Linux enhancements:
+
+```bash
+sudo apt install wine gamescope mangohud vkbasalt gamemode dosbox-staging
 ```

@@ -1,0 +1,46 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          7z a "dist/mr-player-$version-windows-x86_64.zip" \
+            ./target/release/mr-player.exe \
+            README.md LICENSE-MIT LICENSE-APACHE NOTICE.md \
+            ./assets/fonts/IBMPlex-OFL.txt ./assets/fonts/Phosphor-LICENSE.txt
+      - if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          mkdir -p dist
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          tar -czf "dist/mr-player-$version-linux-x86_64.tar.gz" \
+            -C target/release mr-player \
+            -C ../.. README.md LICENSE-MIT LICENSE-APACHE NOTICE.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mr-player-${{ runner.os }}
+          path: dist/*

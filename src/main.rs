@@ -84,11 +84,21 @@ fn main() -> eframe::Result {
         std::process::exit(2);
     });
 
+    let icon = image::load_from_memory(include_bytes!("../assets/icon-256.png"))
+        .map(|i| i.to_rgba8())
+        .ok();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Mr. Player")
         .with_app_id("mr-player")
         .with_inner_size(args.size.unwrap_or([1240.0, 820.0]))
         .with_min_inner_size([860.0, 560.0]);
+    if let Some(icon) = icon {
+        viewport = viewport.with_icon(egui::IconData {
+            width: icon.width(),
+            height: icon.height(),
+            rgba: icon.into_raw(),
+        });
+    }
 
     viewport = if cfg!(target_os = "macos") {
         viewport

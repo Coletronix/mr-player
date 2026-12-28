@@ -42,52 +42,82 @@ pub fn list(slug: &str) -> Vec<ScreenshotItem> {
             modified_unix,
         });
     }
-    out.sort_by(|a, b| b.modified_unix.cmp(&a.modified_unix));
+    out.sort_by_key(|a| std::cmp::Reverse(a.modified_unix));
     out
 }
 
-/// Captures a desktop/game screenshot using an available system tool.
+/// Captures a desktop/game screenshot using an available system tool (or native .NET on Windows 11).
 pub fn capture(slug: &str, tools: &Tools) -> Result<PathBuf, String> {
     let dir = screenshots_dir(slug);
     std::fs::create_dir_all(&dir).map_err(|e| format!("create screenshots dir: {e}"))?;
     let dest = dir.join(format!("{}-{}.png", slug, now_unix()));
 
-    let Some((name, bin)) = &tools.screenshot_tool else {
-        return Err("No screenshot tool found (install grim, scrot, gnome-screenshot, spectacle, or imagemagick).".into());
-    };
-
-    let mut cmd = Command::new(bin);
-    match name.as_str() {
-        "grim" => {
-            cmd.arg(&dest);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = tools;
+        let escaped = dest.display().to_string().replace('\'', "''");
+        let script = format!(
+            "Start-Sleep -Seconds 2; \
+             Add-Type -AssemblyName System.Windows.Forms,System.Drawing; \
+             $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; \
+             $bmp = New-Object System.Drawing.Bitmap($b.Width, $b.Height); \
+             $g = [System.Drawing.Graphics]::FromImage($bmp); \
+             $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size); \
+             $bmp.Save('{escaped}', [System.Drawing.Imaging.ImageFormat]::Png); \
+             $g.Dispose(); $bmp.Dispose()"
+        );
+        let status = Command::new("powershell.exe")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map_err(|e| format!("could not run Windows screenshot capture: {e}"))?;
+        if status.success() && dest.is_file() {
+            return Ok(dest);
         }
-        "scrot" => {
-            cmd.args(["-d", "2"]).arg(&dest);
-        }
-        "gnome-screenshot" => {
-            cmd.args(["-d", "2", "-f"]).arg(&dest);
-        }
-        "spectacle" => {
-            cmd.args(["-b", "-n", "-d", "2000", "-o"]).arg(&dest);
-        }
-        "xfce4-screenshooter" => {
-            cmd.args(["-f", "-d", "2", "-s"]).arg(&dest);
-        }
-        "import" => {
-            cmd.args(["-window", "root"]).arg(&dest);
-        }
-        _ => {
-            cmd.arg(&dest);
-        }
+        Err("Windows screenshot capture exited without saving a file.".into())
     }
 
-    let status = cmd
-        .status()
-        .map_err(|e| format!("could not run {name}: {e}"))?;
-    if status.success() && dest.is_file() {
-        Ok(dest)
-    } else {
-        Err(format!("{name} exited without saving a screenshot."))
+    #[cfg(not(windows))]
+    {
+        let Some((name, bin)) = &tools.screenshot_tool else {
+            return Err("No screenshot tool found (install grim, scrot, gnome-screenshot, spectacle, or imagemagick).".into());
+        };
+
+        let mut cmd = Command::new(bin);
+        match name.as_str() {
+            "grim" => {
+                cmd.arg(&dest);
+            }
+            "scrot" => {
+                cmd.args(["-d", "2"]).arg(&dest);
+            }
+            "gnome-screenshot" => {
+                cmd.args(["-d", "2", "-f"]).arg(&dest);
+            }
+            "spectacle" => {
+                cmd.args(["-b", "-n", "-d", "2000", "-o"]).arg(&dest);
+            }
+            "xfce4-screenshooter" => {
+                cmd.args(["-f", "-d", "2", "-s"]).arg(&dest);
+            }
+            "import" => {
+                cmd.args(["-window", "root"]).arg(&dest);
+            }
+            _ => {
+                cmd.arg(&dest);
+            }
+        }
+
+        let status = cmd
+            .status()
+            .map_err(|e| format!("could not run {name}: {e}"))?;
+        if status.success() && dest.is_file() {
+            Ok(dest)
+        } else {
+            Err(format!("{name} exited without saving a screenshot."))
+        }
     }
 }
 

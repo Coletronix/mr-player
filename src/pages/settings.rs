@@ -2,9 +2,11 @@
 use super::column;
 use crate::app::{App, ToastLevel};
 use crate::config::{
-    Anisotropic, AntiAliasing, AspectRatio, HudMode, Looks, QuickPreset, ResolutionScale, ShaderPreset, Upscaler,
+    Anisotropic, AntiAliasing, AspectRatio, Looks, QuickPreset, ResolutionScale, ShaderPreset, Upscaler,
     WindowMode, read_mr_ripper_games_dir,
 };
+#[cfg(target_os = "linux")]
+use crate::config::HudMode;
 use crate::icons;
 use crate::kit::{self, card, choice, dim, icon_button, section, segmented, switch};
 use crate::theme::{self, ACCENTS, THEMES, mix, t};
@@ -100,13 +102,11 @@ fn appearance(app: &mut App, ui: &mut Ui) {
     )
     .changed()
         && app.looks.follow_mr_ripper
-    {
-        if let Some(rip) = Looks::read_mr_ripper() {
+        && let Some(rip) = Looks::read_mr_ripper() {
             app.looks.theme = rip.theme;
             app.looks.accent = rip.accent;
             app.looks.zoom = rip.zoom;
         }
-    }
 
     let mut system = app.looks.theme == "system";
     if switch(
@@ -226,6 +226,23 @@ fn defaults(app: &mut App, ui: &mut Ui) {
         }
     });
 
+    #[cfg(windows)]
+    {
+        section(ui, "Windows 11 Upscaling");
+        switch(
+            ui,
+            &mut p.use_dgvoodoo,
+            "Use dgVoodoo 2 for DirectX 1–9 games when installed",
+            "Enables forced 1080p/4K resolution, MSAA, and anisotropic filtering",
+        );
+        switch(
+            ui,
+            &mut p.win_high_dpi_aware,
+            "Override high-DPI scaling by default",
+            "Prevents Windows 11 display scaling from cropping classic games",
+        );
+    }
+
     #[cfg(target_os = "linux")]
     {
         section(ui, "Upscaling & Gamescope");
@@ -260,9 +277,12 @@ fn defaults(app: &mut App, ui: &mut Ui) {
     let af_opts: Vec<(Anisotropic, &str)> = Anisotropic::ALL.iter().map(|&a| (a, a.label())).collect();
     segmented(ui, &mut p.anisotropic, &af_opts);
 
-    section(ui, "Default MangoHud overlay");
-    let hud_opts: Vec<(HudMode, &str)> = HudMode::ALL.iter().map(|&h| (h, h.label())).collect();
-    segmented(ui, &mut p.hud, &hud_opts);
+    #[cfg(target_os = "linux")]
+    {
+        section(ui, "Default MangoHud overlay");
+        let hud_opts: Vec<(HudMode, &str)> = HudMode::ALL.iter().map(|&h| (h, h.label())).collect();
+        segmented(ui, &mut p.hud, &hud_opts);
+    }
 
     ui.add_space(6.0);
     switch(ui, &mut p.vsync, "VSync enabled by default", "");
@@ -290,8 +310,8 @@ fn tools_page(app: &mut App, ui: &mut Ui) {
         let ok = path.is_some();
         let hint = tools::install_hint(name);
         tool_line(ui, name, what, ok, path.map(|p| p.display().to_string()).as_deref(), hint, copied);
-        if let Some(slot) = custom {
-            if !ok {
+        if let Some(slot) = custom
+            && !ok {
                 ui.indent(name, |ui| {
                     let mut text = slot.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
                     let edit = ui.add(
@@ -306,8 +326,13 @@ fn tools_page(app: &mut App, ui: &mut Ui) {
                     }
                 });
             }
-        }
     };
+
+    #[cfg(windows)]
+    {
+        tool_row(ui, "dgVoodoo 2", "DirectX 1–9 wrapper for forced HD resolution, MSAA & anisotropic filtering on Windows 11", found.dgvoodoo.as_ref(), Some(&mut app.settings.tool_paths.dgvoodoo), &mut copied_hint);
+        tool_row(ui, "Magpie", "Windows 11 FSR / NIS / Integer / CRT window upscaler", found.magpie.as_ref(), Some(&mut app.settings.tool_paths.magpie), &mut copied_hint);
+    }
 
     #[cfg(not(windows))]
     {

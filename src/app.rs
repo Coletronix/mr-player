@@ -72,12 +72,11 @@ impl App {
         };
         let tools = Tools::detect(&settings.tool_paths);
         // Set detected display resolution as initial default if settings file did not exist yet
-        if !args.demo && !crate::config::config_dir().join("settings.json").is_file() {
-            if let Some((w, h)) = tools.display_res {
+        if !args.demo && !crate::config::config_dir().join("settings.json").is_file()
+            && let Some((w, h)) = tools.display_res {
                 settings.defaults.output_width = w;
                 settings.defaults.output_height = h;
             }
-        }
 
         let games = if args.demo {
             demo::fill(&mut settings)
@@ -307,14 +306,13 @@ impl App {
             self.settings.save();
         }
         // Re-scan this game's prefix/installed_exe in case an install just completed.
-        if !self.demo_mode {
-            if let Some(pos) = self.games.iter().position(|g| g.slug() == session.slug) {
+        if !self.demo_mode
+            && let Some(pos) = self.games.iter().position(|g| g.slug() == session.slug) {
                 let dir = self.games[pos].dir.clone();
                 if let Some(refreshed) = library::load_game_dir(&dir) {
                     self.games[pos] = refreshed;
                 }
             }
-        }
         match exit {
             Some(0) => self.toast(ToastLevel::Info, format!("{} closed", session.title)),
             Some(code) => self.toast(

@@ -105,13 +105,12 @@ impl Looks {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        if looks.follow_mr_ripper {
-            if let Some(rip) = Self::read_mr_ripper() {
+        if looks.follow_mr_ripper
+            && let Some(rip) = Self::read_mr_ripper() {
                 looks.theme = rip.theme;
                 looks.accent = rip.accent;
                 looks.zoom = rip.zoom;
             }
-        }
         looks
     }
 
@@ -184,6 +183,7 @@ impl Upscaler {
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub fn gamescope_flag(self) -> &'static str {
         match self {
             Self::Auto | Self::Fsr => "fsr",
@@ -416,6 +416,7 @@ pub enum HudMode {
     Full,
 }
 
+#[cfg(target_os = "linux")]
 impl HudMode {
     pub const ALL: [Self; 4] = [Self::Off, Self::FpsOnly, Self::Compact, Self::Full];
 
@@ -568,6 +569,8 @@ pub struct LaunchProfile {
 
     // Platform tweaks
     pub win_compat: WinCompat,
+    pub win_high_dpi_aware: bool,
+    pub use_dgvoodoo: bool,
     pub wine_virtual_desktop: bool,
     pub wine_dri3_disable: bool,
     pub wine_disable_quartz: Option<bool>,
@@ -604,6 +607,8 @@ impl Default for LaunchProfile {
             esync: true,
             fsync: true,
             win_compat: WinCompat::Auto,
+            win_high_dpi_aware: true,
+            use_dgvoodoo: true,
             wine_virtual_desktop: true,
             wine_dri3_disable: true,
             wine_disable_quartz: None,
@@ -697,6 +702,8 @@ pub struct ToolPaths {
     pub wine: Option<PathBuf>,
     pub gamescope: Option<PathBuf>,
     pub mangohud: Option<PathBuf>,
+    pub dgvoodoo: Option<PathBuf>,
+    pub magpie: Option<PathBuf>,
     pub dosbox: Option<PathBuf>,
     pub duckstation: Option<PathBuf>,
     pub pcsx2: Option<PathBuf>,

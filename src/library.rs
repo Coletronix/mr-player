@@ -99,18 +99,35 @@ impl GameEntry {
     pub fn save_root(&self) -> Option<PathBuf> {
         match self.manifest.platform {
             GamePlatform::WindowsPc | GamePlatform::Generic => {
-                if let Some(prefix) = &self.wine_prefix {
-                    let drive_c = prefix.join("drive_c");
-                    if drive_c.is_dir() {
-                        return Some(drive_c);
+                #[cfg(windows)]
+                {
+                    if let Some(exe) = &self.installed_exe {
+                        let p = Path::new(exe);
+                        if let Some(parent) = p.parent().filter(|d| d.is_dir()) {
+                            return Some(parent.to_path_buf());
+                        }
                     }
-                    return Some(prefix.clone());
+                    let state = windows_state_dir(&self.manifest.slug);
+                    if state.is_dir() {
+                        return Some(state);
+                    }
+                    Some(self.dir.clone())
                 }
-                let portable = self.dir.join(".wine-prefix");
-                if portable.is_dir() {
-                    return Some(portable);
+                #[cfg(not(windows))]
+                {
+                    if let Some(prefix) = &self.wine_prefix {
+                        let drive_c = prefix.join("drive_c");
+                        if drive_c.is_dir() {
+                            return Some(drive_c);
+                        }
+                        return Some(prefix.clone());
+                    }
+                    let portable = self.dir.join(".wine-prefix");
+                    if portable.is_dir() {
+                        return Some(portable);
+                    }
+                    None
                 }
-                None
             }
             GamePlatform::DosPc => {
                 let dos = self.dir.join("dos-drive");
@@ -135,11 +152,10 @@ pub fn scan_library(settings: &LauncherSettings) -> Vec<GameEntry> {
         }
         // If the user added a single game folder directly, support that too.
         if root.join("game.json").is_file() {
-            if let Some(entry) = load_game_dir(&root) {
-                if seen_dirs.insert(entry.dir.clone()) {
+            if let Some(entry) = load_game_dir(&root)
+                && seen_dirs.insert(entry.dir.clone()) {
                     games.push(entry);
                 }
-            }
             continue;
         }
         let Ok(read_dir) = std::fs::read_dir(&root) else { continue };
@@ -156,15 +172,14 @@ pub fn scan_library(settings: &LauncherSettings) -> Vec<GameEntry> {
             {
                 continue;
             }
-            if let Some(entry) = load_game_dir(&path) {
-                if seen_dirs.insert(entry.dir.clone()) {
+            if let Some(entry) = load_game_dir(&path)
+                && seen_dirs.insert(entry.dir.clone()) {
                     games.push(entry);
                 }
-            }
         }
     }
 
-    games.sort_by(|a, b| a.title().to_ascii_lowercase().cmp(&b.title().to_ascii_lowercase()));
+    games.sort_by_key(|a| a.title().to_ascii_lowercase());
     games
 }
 
@@ -238,36 +253,88 @@ pub fn load_game_dir(dir: &Path) -> Option<GameEntry> {
 }
 
 fn find_wine_state(dir: &Path, slug: &str) -> (Option<PathBuf>, Option<String>) {
-    let portable = dir.join(".wine-prefix");
-    let shared_root = mr_ripper_data_dir().join("games").join(slug);
-    let shared_prefix = shared_root.join("prefix");
-
-    let (prefix, record_roots): (Option<PathBuf>, Vec<PathBuf>) = if portable.is_dir() {
-        (Some(portable.clone()), vec![portable, shared_root])
-    } else if shared_prefix.is_dir() {
-        (Some(shared_prefix), vec![shared_root])
-    } else {
-        (None, vec![shared_root])
-    };
-
-    let mut exe = None;
-    for root in record_roots {
-        for name in ["mrr_launch_rel.txt", "launch_exe.txt"] {
-            let p = root.join(name);
-            if let Ok(text) = std::fs::read_to_string(&p) {
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    exe = Some(trimmed.to_owned());
-                    break;
-                }
+    #[cfg(windows)]
+    {
+        let _ = dir;
+        let record = windows_state_dir(slug).join("launch.txt");
+        if let Ok(text) = std::fs::read_to_string(&record) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+                return (None, Some(trimmed.to_owned()));
             }
         }
-        if exe.is_some() {
-            break;
-        }
+        (None, None)
     }
 
-    (prefix, exe)
+    #[cfg(not(windows))]
+    {
+        let portable = dir.join(".wine-prefix");
+        let shared_root = mr_ripper_data_dir().join("games").join(slug);
+        let shared_prefix = shared_root.join("prefix");
+
+        // Prefer whichever prefix actually has an installed game recorded and present on disk.
+        let candidates: [(PathBuf, PathBuf); 2] = [
+            (portable.clone(), portable),
+            (shared_prefix, shared_root),
+        ];
+
+        for (prefix, record_root) in &candidates {
+            if !prefix.join("drive_c").is_dir() {
+                continue;
+            }
+            if let Some(rel) = read_recorded_exe(prefix, record_root) {
+                return (Some(prefix.clone()), Some(rel));
+            }
+        }
+
+        // Fallback: return an initialized prefix even if no launch record exists yet.
+        for (prefix, _) in &candidates {
+            if prefix.join("drive_c").is_dir() {
+                return (Some(prefix.clone()), None);
+            }
+        }
+
+        (None, None)
+    }
+}
+
+#[cfg(windows)]
+fn windows_state_dir(slug: &str) -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(mr_ripper_data_dir);
+    base.join("MrRipper").join("Games").join(slug)
+}
+
+#[cfg(not(windows))]
+fn read_recorded_exe(prefix: &Path, record_root: &Path) -> Option<String> {
+    let drive_c = prefix.join("drive_c");
+    for name in ["mrr_launch_rel.txt", "launch_exe.txt"] {
+        let p = record_root.join(name);
+        let Ok(text) = std::fs::read_to_string(&p) else { continue };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Handle both relative paths (mrr_launch_rel.txt) and absolute paths (legacy launch_exe.txt).
+        let rel = if Path::new(trimmed).is_absolute() {
+            let abs = Path::new(trimmed);
+            if !abs.is_file() {
+                continue;
+            }
+            abs.strip_prefix(&drive_c)
+                .ok()
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+        } else {
+            let norm = trimmed.replace('\\', "/");
+            let candidate = drive_c.join(&norm);
+            candidate.is_file().then_some(norm)
+        };
+        if rel.is_some() {
+            return rel;
+        }
+    }
+    None
 }
 
 fn find_disc_image(dir: &Path) -> Option<PathBuf> {

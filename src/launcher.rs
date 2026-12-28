@@ -1,7 +1,7 @@
 //! Launching games with emulator-style upscaling, shaders, overlays, and live process tracking.
-use crate::config::{
-    AntiAliasing, AspectRatio, HudMode, LaunchProfile, ShaderPreset, WindowMode, data_dir,
-};
+use crate::config::{AspectRatio, LaunchProfile, ShaderPreset, WindowMode, data_dir};
+#[cfg(target_os = "linux")]
+use crate::config::{AntiAliasing, HudMode};
 use crate::library::{GameEntry, GamePlatform};
 use crate::tools::Tools;
 use std::collections::BTreeMap;
@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum LaunchMode {
     Play,
     Install,
@@ -45,6 +46,7 @@ pub struct RunningSession {
     pub logs: Arc<Mutex<Vec<LogLine>>>,
     pub finished: Arc<AtomicBool>,
     pub exit_code: Arc<Mutex<Option<i32>>>,
+    cancelled: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
 }
 
@@ -58,11 +60,11 @@ impl RunningSession {
     }
 
     pub fn stop(&self) {
-        if let Ok(mut guard) = self.child.lock() {
-            if let Some(child) = guard.as_mut() {
+        self.cancelled.store(true, Ordering::Relaxed);
+        if let Ok(mut guard) = self.child.lock()
+            && let Some(child) = guard.as_mut() {
                 let _ = child.kill();
             }
-        }
     }
 
     pub fn log_snapshot(&self) -> Vec<LogLine> {
@@ -82,9 +84,13 @@ pub struct LaunchPlan {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub struct WineTweaks {
     pub wine_bin: PathBuf,
     pub prefix: PathBuf,
+    pub disc_dir: Option<PathBuf>,
+    pub iso_path: Option<PathBuf>,
+    pub volume_label: String,
     pub compat_version: Option<String>,
     pub msaa_samples: Option<u32>,
     pub anisotropy: u32,
@@ -119,33 +125,59 @@ fn build_windows_plan(
 ) -> Result<LaunchPlan, String> {
     let mut env = BTreeMap::new();
     let mut notes = Vec::new();
+    #[cfg(not(windows))]
     let mut wine_reg_tweaks = None;
 
     #[cfg(windows)]
     {
-        let _ = tools;
+        let mut compat_tokens: Vec<&str> = Vec::new();
         if let Some(compat) = profile.win_compat.wine_value().or_else(|| {
             (!game.manifest.win_compat.is_empty()).then_some(game.manifest.win_compat.as_str())
         }) {
-            let layer = match compat {
-                "win98" => "WIN98",
-                "winxp" => "WINXPSP3",
-                "win7" => "WIN7RTM",
-                _ => "",
-            };
-            if !layer.is_empty() {
-                env.insert("__COMPAT_LAYER".into(), layer.into());
-                notes.push(format!("Windows compatibility layer: {layer}"));
+            match compat {
+                "win98" => compat_tokens.push("WIN98"),
+                "winxp" => compat_tokens.push("WINXPSP3"),
+                "win7" => compat_tokens.push("WIN7RTM"),
+                _ => {}
             }
         }
+        if profile.win_high_dpi_aware {
+            compat_tokens.push("HIGHDPIAWARE");
+        }
+        if !compat_tokens.is_empty() {
+            let layer = compat_tokens.join(" ");
+            env.insert("__COMPAT_LAYER".into(), layer.clone());
+            notes.push(format!("Windows compatibility layer: {layer}"));
+        }
+
+        // If dgVoodoo 2 is enabled and either configured in Tools or present beside the game exe,
+        // write a fresh dgVoodoo.conf with the requested resolution, MSAA, AF, scaling & VSync!
+        if mode == LaunchMode::Play && profile.use_dgvoodoo {
+            let target_dir = profile
+                .custom_exe
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or(game.installed_exe.as_deref())
+                .and_then(|exe| Path::new(exe).parent())
+                .filter(|d| d.is_dir());
+            if let Some(exe_dir) = target_dir
+                && let Some(msg) = configure_dgvoodoo(exe_dir, profile, tools.dgvoodoo.as_deref())
+            {
+                notes.push(msg);
+            }
+        }
+
         apply_extra_env(&profile.extra_env, &mut env);
 
-        if let Some(custom) = profile.custom_exe.as_deref().filter(|s| !s.trim().is_empty()) {
-            let mut args = split_args(&profile.extra_args);
+        if let Some(custom) = profile.custom_exe.as_deref().filter(|s| !s.trim().is_empty() && mode == LaunchMode::Play) {
+            let exe_path = PathBuf::from(custom);
+            let cwd = exe_path.parent().filter(|p| p.is_dir()).unwrap_or(&game.dir).to_path_buf();
+            let args = split_args(&profile.extra_args);
+            notes.push(format!("Custom executable: {custom}"));
             return Ok(LaunchPlan {
-                program: PathBuf::from(custom),
+                program: exe_path,
                 args,
-                cwd: game.dir.clone(),
+                cwd,
                 env,
                 notes,
                 wine_reg_tweaks: None,
@@ -168,6 +200,7 @@ fn build_windows_plan(
                 _ => {}
             }
             args.extend(split_args(&profile.extra_args));
+            notes.push("Windows native launcher (Play.ps1 — mounts ISO automatically)".into());
             return Ok(LaunchPlan {
                 program: PathBuf::from("powershell.exe"),
                 args,
@@ -177,7 +210,7 @@ fn build_windows_plan(
                 wine_reg_tweaks: None,
             });
         }
-        return Err("No Play.ps1 or custom executable found in this game folder.".into());
+        Err("No Play.ps1 or custom executable found in this game folder.".into())
     }
 
     #[cfg(not(windows))]
@@ -208,17 +241,29 @@ fn build_windows_plan(
 
         // Preserve existing Wine prefix if Mr. Ripper already initialized one
         if let Some(prefix) = &game.wine_prefix {
+            let disc_dir = game.has_disc_dir.then(|| {
+                game.dir
+                    .join(game.manifest.disc_dir.as_deref().unwrap_or("disc"))
+            });
             wine_reg_tweaks = Some(WineTweaks {
                 wine_bin: wine.clone(),
                 prefix: prefix.clone(),
+                disc_dir,
+                iso_path: game.iso_path.clone(),
+                volume_label: game.manifest.volume_label.clone(),
                 compat_version: profile.win_compat.wine_value().map(str::to_owned),
                 msaa_samples: profile.anti_aliasing.msaa_samples(),
                 anisotropy: profile.anisotropic.level(),
             });
         }
 
-        // Compute base inner command (play.sh or custom exe)
+        // Compute base inner command:
+        // 1) Custom executable override
+        // 2) Already-installed game in an existing Wine prefix (including ~/.local/share/mr-ripper/games/<slug>/prefix)
+        // 3) Fallback to Mr. Ripper's play.sh (first-time setup, installer, autorun menu, reset)
         let use_gamescope = mode == LaunchMode::Play && profile.use_gamescope && tools.gamescope.is_some();
+        let mut launch_cwd = game.dir.clone();
+
         let (inner_prog, mut inner_args) = if let Some(custom) = profile
             .custom_exe
             .as_deref()
@@ -240,6 +285,50 @@ fn build_windows_plan(
             args.push(custom.to_owned());
             args.extend(split_args(&profile.extra_args));
             notes.push(format!("Custom executable: {custom}"));
+            (wine, args)
+        } else if mode == LaunchMode::Winecfg
+            && let Some(prefix) = &game.wine_prefix
+        {
+            env.insert("WINEPREFIX".into(), prefix.display().to_string());
+            notes.push(format!("Winecfg for {}", prefix.display()));
+            (wine, vec!["winecfg".into()])
+        } else if mode == LaunchMode::Play
+            && let (Some(prefix), Some(rel_exe)) = (&game.wine_prefix, &game.installed_exe)
+            && prefix.join("drive_c").join(rel_exe).is_file()
+        {
+            // Launch the already-installed game directly in its Wine prefix (updating D: CD-ROM symlinks first).
+            let exe_full = prefix.join("drive_c").join(rel_exe);
+            if let Some(parent) = exe_full.parent() {
+                launch_cwd = parent.to_path_buf();
+            }
+            env.insert("WINEPREFIX".into(), prefix.display().to_string());
+            env.insert("WINEDEBUG".into(), "-all".into());
+
+            // Match Mr. Ripper's DirectShow/Quartz video skip default for Win98 games unless overridden
+            let disable_quartz = profile
+                .wine_disable_quartz
+                .unwrap_or_else(|| game.manifest.win_compat.eq_ignore_ascii_case("win98"));
+            if disable_quartz {
+                env.insert("WINEDLLOVERRIDES".into(), "quartz=d".into());
+            }
+
+            let win_exe = format!("C:\\{}", rel_exe.replace('/', "\\"));
+            let mut args = Vec::new();
+            let want_vdesktop = !use_gamescope
+                && (profile.wine_virtual_desktop || profile.window_mode == WindowMode::Windowed);
+            if want_vdesktop {
+                args.push("explorer".into());
+                args.push(format!(
+                    "/desktop={},{}x{}",
+                    game.slug(),
+                    profile.internal_width.max(320),
+                    profile.internal_height.max(240)
+                ));
+            }
+            args.push(win_exe);
+            args.extend(split_args(&profile.extra_args));
+            notes.push(format!("Launching installed game: {rel_exe}"));
+            notes.push(format!("Wine prefix: {}", prefix.display()));
             (wine, args)
         } else {
             let play_sh = game.dir.join("play.sh");
@@ -287,7 +376,7 @@ fn build_windows_plan(
             return Ok(LaunchPlan {
                 program: wrapped_prog,
                 args: wrapped_args,
-                cwd: game.dir.clone(),
+                cwd: launch_cwd,
                 env,
                 notes,
                 wine_reg_tweaks,
@@ -298,7 +387,7 @@ fn build_windows_plan(
         Ok(LaunchPlan {
             program: inner_prog,
             args: inner_args,
-            cwd: game.dir.clone(),
+            cwd: launch_cwd,
             env,
             notes,
             wine_reg_tweaks,
@@ -338,14 +427,14 @@ fn build_dos_plan(game: &GameEntry, profile: &LaunchProfile, tools: &Tools) -> R
         apply_linux_enhancements(game, profile, tools, &mut env, &mut notes);
         let (prog, wrapped_args) = wrap_linux_command(dosbox, &mut args, profile, tools, &mut notes);
         apply_extra_env(&profile.extra_env, &mut env);
-        return Ok(LaunchPlan {
+        Ok(LaunchPlan {
             program: prog,
             args: wrapped_args,
             cwd: game.dir.clone(),
             env,
             notes,
             wine_reg_tweaks: None,
-        });
+        })
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -485,14 +574,14 @@ fn build_console_plan(game: &GameEntry, profile: &LaunchProfile, tools: &Tools) 
         apply_linux_enhancements(game, profile, tools, &mut env, &mut notes);
         let (prog, wrapped_args) = wrap_linux_command(emu_bin, &mut args, profile, tools, &mut notes);
         apply_extra_env(&profile.extra_env, &mut env);
-        return Ok(LaunchPlan {
+        Ok(LaunchPlan {
             program: prog,
             args: wrapped_args,
             cwd: game.dir.clone(),
             env,
             notes,
             wine_reg_tweaks: None,
-        });
+        })
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -648,15 +737,14 @@ fn wrap_linux_command(
     }
 
     // Wrap with Feral GameMode if enabled & installed
-    if profile.gamemode {
-        if let Some(gm) = &tools.gamemoderun {
+    if profile.gamemode
+        && let Some(gm) = &tools.gamemoderun {
             let mut gm_args = vec![prog.display().to_string()];
             gm_args.extend(args);
             prog = gm.clone();
             args = gm_args;
             notes.push("GameMode active".into());
         }
-    }
 
     (prog, args)
 }
@@ -707,11 +795,10 @@ fn write_vkbasalt_conf(slug: &str, profile: &LaunchProfile) -> std::io::Result<P
 }
 
 fn extract_dosbox_autoexec(orig_conf: &Path, game: &GameEntry) -> String {
-    if let Ok(text) = std::fs::read_to_string(orig_conf) {
-        if let Some(pos) = text.to_ascii_lowercase().find("[autoexec]") {
+    if let Ok(text) = std::fs::read_to_string(orig_conf)
+        && let Some(pos) = text.to_ascii_lowercase().find("[autoexec]") {
             return text[pos..].to_owned();
         }
-    }
     let mount_d = if let Some(iso) = &game.iso_path {
         format!("imgmount d \"{}\" -t iso", iso.display())
     } else if game.has_disc_dir {
@@ -790,42 +877,75 @@ fn generate_dosbox_conf(profile: &LaunchProfile, staging: bool, autoexec: &str) 
     )
 }
 
-/// Applies Direct3D / Windows compatibility registry tweaks to an existing Wine prefix before launch.
+/// Refreshes CD-ROM drive symlinks (`d:` / `d::`) and applies Direct3D / Windows compatibility
+/// registry tweaks in a single fast `regedit` import.
 fn apply_wine_reg_tweaks(tweaks: &WineTweaks, logs: &Arc<Mutex<Vec<LogLine>>>) {
     if !tweaks.prefix.join("drive_c").is_dir() {
         return;
     }
-    let reg = |key: &str, value: &str, data: &str| {
-        let _ = Command::new(&tweaks.wine_bin)
-            .env("WINEPREFIX", &tweaks.prefix)
-            .env("WINEDEBUG", "-all")
-            .args(["reg", "add", key, "/v", value, "/t", "REG_SZ", "/d", data, "/f"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    };
+
+    // Keep Wine's D: CD-ROM drive pointed at the current game folder (even if moved/re-ripped).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let dosdevices = tweaks.prefix.join("dosdevices");
+        let _ = std::fs::create_dir_all(&dosdevices);
+        if let Some(disc_dir) = &tweaks.disc_dir
+            && disc_dir.is_dir() {
+                let d_link = dosdevices.join("d:");
+                let _ = std::fs::remove_file(&d_link);
+                let _ = symlink(disc_dir, &d_link);
+                if !tweaks.volume_label.is_empty() {
+                    let label_file = disc_dir.join(".windows-label");
+                    if !label_file.exists() {
+                        let _ = std::fs::write(label_file, format!("{}\n", tweaks.volume_label));
+                    }
+                }
+            }
+        if let Some(iso) = &tweaks.iso_path
+            && iso.is_file() {
+                let d_iso = dosdevices.join("d::");
+                let _ = std::fs::remove_file(&d_iso);
+                let _ = symlink(iso, &d_iso);
+            }
+    }
+
+    // Batch all Wine registry updates into one fast `wine regedit /s` call.
+    let mut reg = String::from("Windows Registry Editor Version 5.00\r\n\r\n");
+    reg.push_str("[HKEY_LOCAL_MACHINE\\Software\\Wine\\Drives]\r\n\"d:\"=\"cdrom\"\r\n\r\n");
     if let Some(compat) = &tweaks.compat_version {
-        reg(r"HKCU\Software\Wine", "Version", compat);
+        reg.push_str(&format!("[HKEY_CURRENT_USER\\Software\\Wine]\r\n\"Version\"=\"{compat}\"\r\n\r\n"));
         push_log(logs, LogKind::Info, format!("Applied Wine Windows version: {compat}"));
     }
+    reg.push_str("[HKEY_CURRENT_USER\\Software\\Wine\\Direct3D]\r\n");
     if let Some(msaa) = tweaks.msaa_samples {
-        reg(r"HKCU\Software\Wine\Direct3D", "Multisampling", "enabled");
-        reg(r"HKCU\Software\Wine\Direct3D", "SampleCount", &msaa.to_string());
+        reg.push_str(&format!("\"Multisampling\"=\"enabled\"\r\n\"SampleCount\"=\"{msaa}\"\r\n"));
         push_log(logs, LogKind::Info, format!("Applied Wine Direct3D MSAA: {msaa}x"));
     } else {
-        reg(r"HKCU\Software\Wine\Direct3D", "Multisampling", "disabled");
+        reg.push_str("\"Multisampling\"=\"disabled\"\r\n");
     }
     if tweaks.anisotropy > 0 {
-        reg(
-            r"HKCU\Software\Wine\Direct3D",
-            "MaxAnisotropy",
-            &tweaks.anisotropy.to_string(),
-        );
+        reg.push_str(&format!("\"MaxAnisotropy\"=\"{}\"\r\n", tweaks.anisotropy));
         push_log(
             logs,
             LogKind::Info,
             format!("Applied Wine Direct3D anisotropic filtering: {}x", tweaks.anisotropy),
         );
+    }
+
+    let reg_dir = data_dir().join("runtime");
+    if std::fs::create_dir_all(&reg_dir).is_ok() {
+        let reg_file = reg_dir.join("wine_tweaks.reg");
+        if std::fs::write(&reg_file, reg).is_ok() {
+            let _ = Command::new(&tweaks.wine_bin)
+                .env("WINEPREFIX", &tweaks.prefix)
+                .env("WINEDEBUG", "-all")
+                .args(["regedit", "/s"])
+                .arg(&reg_file)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
 }
 
@@ -838,6 +958,7 @@ pub fn spawn(
 ) -> Result<RunningSession, String> {
     let logs = Arc::new(Mutex::new(Vec::new()));
     let finished = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::new(AtomicBool::new(false));
     let exit_code = Arc::new(Mutex::new(None));
     let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
 
@@ -858,6 +979,7 @@ pub fn spawn(
 
     let logs_t = Arc::clone(&logs);
     let finished_t = Arc::clone(&finished);
+    let cancelled_t = Arc::clone(&cancelled);
     let exit_t = Arc::clone(&exit_code);
     let child_t = Arc::clone(&child_slot);
 
@@ -865,12 +987,31 @@ pub fn spawn(
         if let Some(tweaks) = &plan.wine_reg_tweaks {
             apply_wine_reg_tweaks(tweaks, &logs_t);
         }
+        if cancelled_t.load(Ordering::Relaxed) {
+            push_log(&logs_t, LogKind::Warn, "Launch cancelled before start.".into());
+            write_last_log(&logs_t);
+            finished_t.store(true, Ordering::Relaxed);
+            ctx.request_repaint();
+            return;
+        }
 
         let mut cmd = Command::new(&plan.program);
         cmd.args(&plan.args)
             .current_dir(&plan.cwd)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            if plan
+                .program
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("powershell.exe"))
+            {
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+        }
         for (k, v) in &plan.env {
             cmd.env(k, v);
         }
@@ -959,6 +1100,7 @@ pub fn spawn(
                 );
             }
         }
+        write_last_log(&logs_t);
         finished_t.store(true, Ordering::Relaxed);
         ctx.request_repaint();
     });
@@ -971,8 +1113,104 @@ pub fn spawn(
         logs,
         finished,
         exit_code,
+        cancelled,
         child: child_slot,
     })
+}
+
+/// Generates a `dgVoodoo.conf` (and copies x86 DirectX wrapper DLLs if dgVoodoo2 folder is set)
+/// so classic DirectX 1–9 PC games upscale cleanly on Windows 11 with MSAA, AF, and VSync.
+#[cfg(any(windows, test))]
+fn generate_dgvoodoo_conf(profile: &LaunchProfile) -> String {
+    let scaling = match (profile.upscaler, profile.aspect_ratio) {
+        (crate::config::Upscaler::Integer, _) => "centered_ar",
+        (_, AspectRatio::Stretch) => "stretched",
+        _ => "stretched_ar",
+    };
+    let fullscreen = profile.window_mode != WindowMode::Windowed;
+    let res = format!("{}x{}", profile.output_width.max(640), profile.output_height.max(480));
+    let aa = match profile.anti_aliasing.msaa_samples() {
+        Some(2) => "2x",
+        Some(4) => "4x",
+        Some(8) => "8x",
+        _ => "appdriven",
+    };
+    let af = match profile.anisotropic.level() {
+        2 => "2",
+        4 => "4",
+        8 => "8",
+        16 => "16",
+        _ => "appdriven",
+    };
+    let vsync = if profile.vsync { "true" } else { "false" };
+    let bilinear = !matches!(profile.upscaler, crate::config::Upscaler::Nearest | crate::config::Upscaler::Integer);
+    format!(
+        "; Generated by Mr. Player\r\n\
+         [General]\r\n\
+         OutputAPI = bestavailable\r\n\
+         FullScreenMode = {fullscreen}\r\n\
+         ScalingMode = {scaling}\r\n\
+         ProgressiveScanlineOrder = true\r\n\
+         \r\n\
+         [GeneralExt]\r\n\
+         DesktopResolution = {res}\r\n\
+         Deframer = false\r\n\
+         \r\n\
+         [DirectX]\r\n\
+         DisableAndPassThru = false\r\n\
+         Resolution = {res}\r\n\
+         Antialiasing = {aa}\r\n\
+         Filtering = {af}\r\n\
+         BilinearBlitStretch = {bilinear}\r\n\
+         ForceVerticalSync = {vsync}\r\n\
+         dgVoodooWatermark = false\r\n"
+    )
+}
+
+#[cfg(windows)]
+fn configure_dgvoodoo(exe_dir: &Path, profile: &LaunchProfile, dgvoodoo_root: Option<&Path>) -> Option<String> {
+    let has_local_dlls = ["DDraw.dll", "D3D8.dll", "D3D9.dll", "dgVoodoo.conf"]
+        .iter()
+        .any(|f| exe_dir.join(f).is_file());
+    if !has_local_dlls {
+        let root = dgvoodoo_root?;
+        let x86 = root.join("MS").join("x86");
+        if !x86.is_dir() {
+            return None;
+        }
+        for dll in ["DDraw.dll", "D3DImm.dll", "D3D8.dll", "D3D9.dll"] {
+            let src = x86.join(dll);
+            let dst = exe_dir.join(dll);
+            if src.is_file() && !dst.exists() {
+                let _ = std::fs::copy(&src, &dst);
+            }
+        }
+    }
+    let conf = generate_dgvoodoo_conf(profile);
+    if std::fs::write(exe_dir.join("dgVoodoo.conf"), conf).is_ok() {
+        Some(format!(
+            "dgVoodoo 2 active: {}×{}, MSAA {}, AF {}",
+            profile.output_width,
+            profile.output_height,
+            profile.anti_aliasing.label(),
+            profile.anisotropic.label()
+        ))
+    } else {
+        None
+    }
+}
+
+fn write_last_log(logs: &Arc<Mutex<Vec<LogLine>>>) {
+    let dir = data_dir();
+    if std::fs::create_dir_all(&dir).is_ok()
+        && let Ok(g) = logs.lock() {
+            let text = g
+                .iter()
+                .map(|l| format!("[{:?}] {}", l.kind, l.text))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let _ = std::fs::write(dir.join("last-launch.log"), text);
+        }
 }
 
 fn push_log(logs: &Arc<Mutex<Vec<LogLine>>>, kind: LogKind, text: String) {
@@ -987,11 +1225,10 @@ fn push_log(logs: &Arc<Mutex<Vec<LogLine>>>, kind: LogKind, text: String) {
 
 fn apply_extra_env(raw: &str, env: &mut BTreeMap<String, String>) {
     for token in raw.split_whitespace() {
-        if let Some((k, v)) = token.split_once('=') {
-            if !k.trim().is_empty() {
+        if let Some((k, v)) = token.split_once('=')
+            && !k.trim().is_empty() {
                 env.insert(k.trim().to_owned(), v.trim().to_owned());
             }
-        }
     }
 }
 
@@ -1029,9 +1266,11 @@ mod tests {
 
     #[test]
     fn generates_dosbox_shader_conf() {
-        let mut p = LaunchProfile::default();
-        p.shader = ShaderPreset::CrtScanlines;
-        p.aspect_ratio = AspectRatio::Ratio4x3;
+        let p = LaunchProfile {
+            shader: ShaderPreset::CrtScanlines,
+            aspect_ratio: AspectRatio::Ratio4x3,
+            ..Default::default()
+        };
         let conf = generate_dosbox_conf(&p, true, "[autoexec]\nd:\ngame.exe");
         assert!(conf.contains("glshader=crt/easymode"));
         assert!(conf.contains("aspect=true"));
@@ -1094,11 +1333,13 @@ mod tests {
             installed_exe: None,
             demo: false,
         };
-        let mut profile = LaunchProfile::default();
-        profile.use_gamescope = true;
-        profile.upscaler = crate::config::Upscaler::Fsr;
-        profile.hud = HudMode::Compact;
-        profile.fps_limit = 60;
+        let profile = LaunchProfile {
+            use_gamescope: true,
+            upscaler: crate::config::Upscaler::Fsr,
+            hud: HudMode::Compact,
+            fps_limit: 60,
+            ..Default::default()
+        };
         let tools = Tools {
             wine: Some(PathBuf::from("/usr/bin/wine")),
             gamescope: Some(PathBuf::from("/usr/bin/gamescope")),
@@ -1112,5 +1353,57 @@ mod tests {
         assert_eq!(plan.env.get("MANGOHUD").map(String::as_str), Some("1"));
         assert_eq!(plan.env.get("LIBGL_DRI3_DISABLE").map(String::as_str), Some("1"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn launches_installed_wine_game_directly() {
+        let tmp = std::env::temp_dir().join("mr-player-test-installed");
+        let prefix = tmp.join("prefix");
+        let exe_dir = prefix.join("drive_c/Program Files/Game");
+        let _ = std::fs::create_dir_all(&exe_dir);
+        std::fs::write(exe_dir.join("Game.exe"), b"MZ").unwrap();
+        let game = GameEntry {
+            dir: tmp.clone(),
+            manifest: crate::library::GameManifest {
+                title: "Installed Game".into(),
+                slug: "installed-game".into(),
+                platform: GamePlatform::WindowsPc,
+                win_compat: "win98".into(),
+                ..Default::default()
+            },
+            icon_path: None,
+            iso_path: None,
+            has_disc_dir: true,
+            size_bytes: 100,
+            wine_prefix: Some(prefix.clone()),
+            installed_exe: Some("Program Files/Game/Game.exe".into()),
+            demo: false,
+        };
+        let profile = LaunchProfile::default();
+        let tools = Tools {
+            wine: Some(PathBuf::from("/usr/bin/wine")),
+            ..Default::default()
+        };
+        let plan = build_plan(&game, &profile, &tools, LaunchMode::Play).unwrap();
+        assert_eq!(plan.program, PathBuf::from("/usr/bin/wine"));
+        assert_eq!(plan.cwd, exe_dir);
+        assert_eq!(plan.env.get("WINEPREFIX").map(String::as_str), Some(prefix.to_str().unwrap()));
+        assert_eq!(plan.env.get("WINEDLLOVERRIDES").map(String::as_str), Some("quartz=d"));
+        assert!(plan.args.iter().any(|a| a == r"C:\Program Files\Game\Game.exe"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn generates_dgvoodoo_windows_conf() {
+        let mut p = LaunchProfile::default();
+        p.apply_preset(crate::config::QuickPreset::HighDef);
+        p.output_width = 2560;
+        p.output_height = 1440;
+        let conf = generate_dgvoodoo_conf(&p);
+        assert!(conf.contains("Resolution = 2560x1440"));
+        assert!(conf.contains("Antialiasing = 4x"));
+        assert!(conf.contains("Filtering = 16"));
+        assert!(conf.contains("dgVoodooWatermark = false"));
     }
 }

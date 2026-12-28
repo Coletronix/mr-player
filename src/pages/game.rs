@@ -2,9 +2,11 @@
 use super::column;
 use crate::app::{App, ToastLevel};
 use crate::config::{
-    Anisotropic, AntiAliasing, AspectRatio, DosCycles, HudMode, LaunchProfile, QuickPreset, ResolutionScale,
+    Anisotropic, AntiAliasing, AspectRatio, DosCycles, LaunchProfile, QuickPreset, ResolutionScale,
     ShaderPreset, Upscaler, WinCompat, WindowMode,
 };
+#[cfg(target_os = "linux")]
+use crate::config::HudMode;
 use crate::icons;
 use crate::kit::{
     self, bytes, card, chip, choice, danger_button, dim, elide, notice, paint_game_art, playtime, primary_button,
@@ -171,7 +173,10 @@ fn header(app: &mut App, ui: &mut Ui, idx: usize) {
 fn display_tab(app: &mut App, ui: &mut Ui, idx: usize) {
     let slug = app.games[idx].slug().to_owned();
     let platform = app.games[idx].manifest.platform;
+    #[cfg(target_os = "linux")]
     let has_gamescope = app.tools.gamescope.is_some();
+    #[cfg(windows)]
+    let has_dgvoodoo = app.tools.dgvoodoo.is_some();
     let monitor_res = app.tools.display_res;
 
     let mut custom = app.settings.meta(&slug).use_custom_profile;
@@ -206,12 +211,11 @@ fn display_tab(app: &mut App, ui: &mut Ui, idx: usize) {
     // Upscaling & Display Resolution Card
     card(ui, |ui| {
         kit::heading(ui, "Upscaling & Resolution", 15.0, |ui| {
-            if let Some((mw, mh)) = monitor_res {
-                if kit::link(ui, &format!("Match display ({mw}×{mh})")).clicked() {
+            if let Some((mw, mh)) = monitor_res
+                && kit::link(ui, &format!("Match display ({mw}×{mh})")).clicked() {
                     profile.output_width = mw;
                     profile.output_height = mh;
                 }
-            }
         });
         ui.add_space(6.0);
 
@@ -233,6 +237,27 @@ fn display_tab(app: &mut App, ui: &mut Ui, idx: usize) {
                 );
             }
             ui.add_space(6.0);
+        }
+        #[cfg(windows)]
+        {
+            if platform == GamePlatform::WindowsPc {
+                switch(
+                    ui,
+                    &mut profile.use_dgvoodoo,
+                    "Upscale classic DirectX games with dgVoodoo 2",
+                    "Forces output resolution, MSAA, anisotropic filtering, and VSync for DirectX 1–9 games on Windows 11.",
+                );
+                if profile.use_dgvoodoo && !has_dgvoodoo {
+                    ui.add_space(4.0);
+                    notice(
+                        ui,
+                        icons::INFO,
+                        t().accent_ink,
+                        "Optional: extract dgVoodoo 2 to C:\\dgVoodoo2 (or set its path in Settings → Tools) to enable hardware HD upscaling, MSAA, and AF on older DirectX games.",
+                    );
+                }
+                ui.add_space(6.0);
+            }
         }
 
         section(ui, "Upscaling filter");
@@ -321,7 +346,9 @@ fn display_tab(app: &mut App, ui: &mut Ui, idx: usize) {
 fn graphics_tab(app: &mut App, ui: &mut Ui, idx: usize) {
     let slug = app.games[idx].slug().to_owned();
     let platform = app.games[idx].manifest.platform;
+    #[cfg(target_os = "linux")]
     let has_vkbasalt = app.tools.vkbasalt;
+    #[cfg(target_os = "linux")]
     let has_mangohud = app.tools.mangohud.is_some();
 
     let custom = app.settings.meta(&slug).use_custom_profile;
@@ -334,6 +361,7 @@ fn graphics_tab(app: &mut App, ui: &mut Ui, idx: usize) {
         let shader_opts = ShaderPreset::ALL.map(|s| (s, s.label(), s.note()));
         choice(ui, "shader", &mut profile.shader, &shader_opts);
 
+        #[cfg(target_os = "linux")]
         if profile.shader != ShaderPreset::None && platform == GamePlatform::WindowsPc && !has_vkbasalt {
             ui.add_space(4.0);
             notice(
@@ -365,67 +393,83 @@ fn graphics_tab(app: &mut App, ui: &mut Ui, idx: usize) {
 
     ui.add_space(10.0);
 
-    card(ui, |ui| {
-        kit::heading(ui, "Performance Overlay & Engine", 15.0, |_| {});
-        section(ui, "MangoHud performance overlay");
-        let hud_opts: Vec<(HudMode, &str)> = HudMode::ALL.iter().map(|&h| (h, h.label())).collect();
-        segmented(ui, &mut profile.hud, &hud_opts);
-        if profile.hud != HudMode::Off && !has_mangohud {
-            ui.add_space(4.0);
-            notice(
-                ui,
-                icons::INFO,
-                t().warning,
-                "MangoHud is not installed yet. Install with `sudo apt install mangohud` to show FPS and frametime graphs.",
-            );
-        }
+    #[cfg(target_os = "linux")]
+    {
+        card(ui, |ui| {
+            kit::heading(ui, "Performance Overlay & Engine", 15.0, |_| {});
+            section(ui, "MangoHud performance overlay");
+            let hud_opts: Vec<(HudMode, &str)> = HudMode::ALL.iter().map(|&h| (h, h.label())).collect();
+            segmented(ui, &mut profile.hud, &hud_opts);
+            if profile.hud != HudMode::Off && !has_mangohud {
+                ui.add_space(4.0);
+                notice(
+                    ui,
+                    icons::INFO,
+                    t().warning,
+                    "MangoHud is not installed yet. Install with `sudo apt install mangohud` to show FPS and frametime graphs.",
+                );
+            }
 
-        ui.add_space(6.0);
-        #[cfg(target_os = "linux")]
-        {
+            ui.add_space(6.0);
             switch(ui, &mut profile.gamemode, "Feral GameMode", "Requests performance CPU governor while the game runs");
-        }
-        if platform == GamePlatform::WindowsPc {
-            switch(ui, &mut profile.esync, "Wine ESYNC", "Reduces thread synchronization overhead in Wine");
-            switch(ui, &mut profile.fsync, "Wine FSYNC", "Uses Linux futex2 for smoother frame pacing when supported");
-        }
-    });
-
-    ui.add_space(10.0);
+            if platform == GamePlatform::WindowsPc {
+                switch(ui, &mut profile.esync, "Wine ESYNC", "Reduces thread synchronization overhead in Wine");
+                switch(ui, &mut profile.fsync, "Wine FSYNC", "Uses Linux futex2 for smoother frame pacing when supported");
+            }
+        });
+        ui.add_space(10.0);
+    }
 
     // Platform-specific compatibility tweaks
     match platform {
         GamePlatform::WindowsPc | GamePlatform::Generic => {
             card(ui, |ui| {
-                kit::heading(ui, "Windows & Wine Compatibility", 15.0, |_| {});
+                kit::heading(
+                    ui,
+                    if cfg!(windows) { "Windows 11 Compatibility" } else { "Windows & Wine Compatibility" },
+                    15.0,
+                    |_| {},
+                );
                 section(ui, "Windows version");
                 let compat_opts: Vec<(WinCompat, &str, &str)> = WinCompat::ALL.iter().map(|&c| (c, c.label(), "")).collect();
                 choice(ui, "win compat", &mut profile.win_compat, &compat_opts);
                 ui.add_space(4.0);
-                switch(
-                    ui,
-                    &mut profile.wine_virtual_desktop,
-                    "Wine virtual desktop (when not using Gamescope)",
-                    "Prevents resolution-switch glitches in Win98/XP era games",
-                );
-                switch(
-                    ui,
-                    &mut profile.wine_dri3_disable,
-                    "Legacy DirectDraw black-screen fix (LIBGL_DRI3_DISABLE=1)",
-                    "Recommended for late-90s and early-2000s DirectX 7/8 games on Mesa/XWayland",
-                );
-                section(ui, "DirectShow / Quartz intro videos");
-                let mut vid_choice = match profile.wine_disable_quartz {
-                    None => 0u8,
-                    Some(true) => 1u8,
-                    Some(false) => 2u8,
-                };
-                if segmented(ui, &mut vid_choice, &[(0, "Auto"), (1, "Skip (fix black stall)"), (2, "Enable videos")]) {
-                    profile.wine_disable_quartz = match vid_choice {
-                        1 => Some(true),
-                        2 => Some(false),
-                        _ => None,
+                #[cfg(windows)]
+                {
+                    switch(
+                        ui,
+                        &mut profile.win_high_dpi_aware,
+                        "Override high-DPI scaling (HIGHDPIAWARE)",
+                        "Keeps classic games sharp and uncropped on 125%–200% Windows 11 displays",
+                    );
+                }
+                #[cfg(not(windows))]
+                {
+                    switch(
+                        ui,
+                        &mut profile.wine_virtual_desktop,
+                        "Wine virtual desktop (when not using Gamescope)",
+                        "Prevents resolution-switch glitches in Win98/XP era games",
+                    );
+                    switch(
+                        ui,
+                        &mut profile.wine_dri3_disable,
+                        "Legacy DirectDraw black-screen fix (LIBGL_DRI3_DISABLE=1)",
+                        "Recommended for late-90s and early-2000s DirectX 7/8 games on Mesa/XWayland",
+                    );
+                    section(ui, "DirectShow / Quartz intro videos");
+                    let mut vid_choice = match profile.wine_disable_quartz {
+                        None => 0u8,
+                        Some(true) => 1u8,
+                        Some(false) => 2u8,
                     };
+                    if segmented(ui, &mut vid_choice, &[(0, "Auto"), (1, "Skip (fix black stall)"), (2, "Enable videos")]) {
+                        profile.wine_disable_quartz = match vid_choice {
+                            1 => Some(true),
+                            2 => Some(false),
+                            _ => None,
+                        };
+                    }
                 }
             });
         }
@@ -457,11 +501,10 @@ fn saves_tab(app: &mut App, ui: &mut Ui, idx: usize) {
     // Save Snapshots Card
     card(ui, |ui| {
         kit::heading(ui, "Save Snapshots", 15.0, |ui| {
-            if let Some(root) = &save_root {
-                if kit::link(ui, "Open save folder").clicked() {
+            if let Some(root) = &save_root
+                && kit::link(ui, "Open save folder").clicked() {
                     let _ = open::that(root);
                 }
-            }
         });
         dim(ui, "Back up this game's save files and settings anytime — like emulator save slots. Restoring automatically backs up your current saves first.");
         ui.add_space(8.0);
@@ -670,11 +713,10 @@ fn files_tab(app: &mut App, ui: &mut Ui, idx: usize) {
             {
                 profile.custom_exe = (!custom_exe_str.trim().is_empty()).then_some(custom_exe_str.clone());
             }
-            if kit::button(ui, icons::FOLDER_OPEN, "Browse").clicked() {
-                if let Some(picked) = rfd::FileDialog::new().set_directory(&g.dir).pick_file() {
+            if kit::button(ui, icons::FOLDER_OPEN, "Browse").clicked()
+                && let Some(picked) = rfd::FileDialog::new().set_directory(&g.dir).pick_file() {
                     profile.custom_exe = Some(picked.display().to_string());
                 }
-            }
         });
 
         section(ui, "Extra launch arguments");
@@ -787,12 +829,23 @@ fn launch_bar(app: &mut App, ui: &mut Ui, rect: Rect, idx: usize) {
         ui.set_width(room);
         ui.spacing_mut().item_spacing.y = 4.0;
         let runtime_tag = if platform == GamePlatform::WindowsPc {
-            if profile.use_gamescope && app.tools.gamescope.is_some() {
-                "Wine + Gamescope"
-            } else if app.tools.wine.is_some() {
-                "Wine"
-            } else {
-                "Wine not installed"
+            #[cfg(windows)]
+            {
+                if profile.use_dgvoodoo && app.tools.dgvoodoo.is_some() {
+                    "Windows Native + dgVoodoo 2"
+                } else {
+                    "Windows Native"
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                if profile.use_gamescope && app.tools.gamescope.is_some() {
+                    "Wine + Gamescope"
+                } else if app.tools.wine.is_some() {
+                    "Wine"
+                } else {
+                    "Wine not installed"
+                }
             }
         } else {
             platform.label()
@@ -820,10 +873,16 @@ fn launch_bar(app: &mut App, ui: &mut Ui, rect: Rect, idx: usize) {
             app.stop_running();
         }
     } else {
+        let needs_install = platform == GamePlatform::WindowsPc
+            && app.games[idx].installed_exe.is_none()
+            && app.games[idx].manifest.installer.is_some()
+            && profile.custom_exe.as_deref().is_none_or(|s| s.trim().is_empty());
         let label = if is_demo {
             "Demo game"
         } else if running_any {
             "Another running"
+        } else if needs_install {
+            "Install & Play"
         } else {
             "Play"
         };
@@ -849,12 +908,11 @@ fn launch_bar(app: &mut App, ui: &mut Ui, rect: Rect, idx: usize) {
         if kit::link(&mut under, "View launch log").clicked() {
             app.show_log = true;
         }
-    } else if platform == GamePlatform::WindowsPc && !is_demo {
-        if kit::link(&mut under, "Run installer").clicked() {
+    } else if platform == GamePlatform::WindowsPc && !is_demo
+        && kit::link(&mut under, "Run installer").clicked() {
             let ctx = under.ctx().clone();
             app.launch_selected(LaunchMode::Install, ctx);
         }
-    }
 }
 
 pub fn log_modal(app: &mut App, ctx: &egui::Context) {

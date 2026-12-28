@@ -3,12 +3,15 @@ use crate::config::ToolPaths;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Default)]
+#[allow(dead_code)]
 pub struct Tools {
     pub wine: Option<PathBuf>,
     pub gamescope: Option<PathBuf>,
     pub mangohud: Option<PathBuf>,
     pub vkbasalt: bool,
     pub gamemoderun: Option<PathBuf>,
+    pub dgvoodoo: Option<PathBuf>,
+    pub magpie: Option<PathBuf>,
     pub dosbox: Option<PathBuf>,
     pub dosbox_is_staging: bool,
     pub duckstation: Option<PathBuf>,
@@ -22,21 +25,58 @@ pub struct Tools {
 
 impl Tools {
     pub fn detect(overrides: &ToolPaths) -> Self {
-        let wine = pick(&overrides.wine, &["wine", "wine64"]);
-        let gamescope = pick(&overrides.gamescope, &["gamescope"]);
-        let mangohud = pick(&overrides.mangohud, &["mangohud"]);
+        let wine = pick(&overrides.wine, &["wine", "wine64"], &[]);
+        let gamescope = pick(&overrides.gamescope, &["gamescope"], &[]);
+        let mangohud = pick(&overrides.mangohud, &["mangohud"], &[]);
         let vkbasalt = detect_vkbasalt();
         let gamemoderun = find_in_path(&["gamemoderun"]);
-        let dosbox = pick(&overrides.dosbox, &["dosbox-staging", "dosbox-x", "dosbox"]);
+        let dgvoodoo = detect_dgvoodoo(&overrides.dgvoodoo);
+        let magpie = pick(
+            &overrides.magpie,
+            &["Magpie", "magpie"],
+            &[r"Magpie\Magpie.exe", r"Programs\Magpie\Magpie.exe"],
+        );
+        let dosbox = pick(
+            &overrides.dosbox,
+            &["dosbox-staging", "dosbox-x", "dosbox"],
+            &[
+                r"DOSBox-Staging\dosbox.exe",
+                r"DOSBox-X\dosbox-x.exe",
+                r"DOSBox-0.74-3\DOSBox.exe",
+            ],
+        );
         let dosbox_is_staging = dosbox
             .as_ref()
-            .and_then(|p| p.file_name())
-            .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("staging"));
-        let duckstation = pick(&overrides.duckstation, &["duckstation-qt", "duckstation", "duckstation-nogui"]);
-        let pcsx2 = pick(&overrides.pcsx2, &["pcsx2-qt", "pcsx2"]);
-        let ppsspp = pick(&overrides.ppsspp, &["PPSSPPSDL", "PPSSPPQt", "ppsspp"]);
-        let dolphin = pick(&overrides.dolphin, &["dolphin-emu", "dolphin-emu-nogui", "dolphin"]);
-        let retroarch = pick(&overrides.retroarch, &["retroarch"]);
+            .and_then(|p| p.to_string_lossy().to_ascii_lowercase().contains("staging").then_some(()))
+            .is_some();
+        let duckstation = pick(
+            &overrides.duckstation,
+            &["duckstation-qt", "duckstation", "duckstation-nogui", "duckstation-qt-x64-ReleaseLTCG"],
+            &[
+                r"DuckStation\duckstation-qt-x64-ReleaseLTCG.exe",
+                r"DuckStation\duckstation-qt.exe",
+            ],
+        );
+        let pcsx2 = pick(
+            &overrides.pcsx2,
+            &["pcsx2-qt", "pcsx2"],
+            &[r"PCSX2\pcsx2-qt.exe", r"PCSX2\pcsx2.exe"],
+        );
+        let ppsspp = pick(
+            &overrides.ppsspp,
+            &["PPSSPPSDL", "PPSSPPQt", "PPSSPPWindows64", "ppsspp"],
+            &[r"PPSSPP\PPSSPPWindows64.exe", r"PPSSPP\PPSSPPWindows.exe"],
+        );
+        let dolphin = pick(
+            &overrides.dolphin,
+            &["dolphin-emu", "dolphin-emu-nogui", "Dolphin", "dolphin"],
+            &[r"Dolphin-x64\Dolphin.exe", r"Dolphin\Dolphin.exe"],
+        );
+        let retroarch = pick(
+            &overrides.retroarch,
+            &["retroarch"],
+            &[r"RetroArch\retroarch.exe", r"RetroArch-Win64\retroarch.exe"],
+        );
         let screenshot_tool = detect_screenshot_tool();
         let display_res = detect_display_resolution();
 
@@ -46,6 +86,8 @@ impl Tools {
             mangohud,
             vkbasalt,
             gamemoderun,
+            dgvoodoo,
+            magpie,
             dosbox,
             dosbox_is_staging,
             duckstation,
@@ -59,7 +101,7 @@ impl Tools {
     }
 }
 
-fn pick(override_path: &Option<PathBuf>, names: &[&str]) -> Option<PathBuf> {
+fn pick(override_path: &Option<PathBuf>, names: &[&str], win_subpaths: &[&str]) -> Option<PathBuf> {
     if let Some(path) = override_path {
         if path.is_file() {
             return Some(path.clone());
@@ -68,7 +110,68 @@ fn pick(override_path: &Option<PathBuf>, names: &[&str]) -> Option<PathBuf> {
             return Some(found);
         }
     }
-    find_in_path(names)
+    if let Some(found) = find_in_path(names) {
+        return Some(found);
+    }
+    find_in_windows_dirs(win_subpaths)
+}
+
+#[cfg(windows)]
+fn find_in_windows_dirs(subpaths: &[&str]) -> Option<PathBuf> {
+    if subpaths.is_empty() {
+        return None;
+    }
+    let mut roots = Vec::new();
+    for var in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA", "USERPROFILE"] {
+        if let Some(val) = std::env::var_os(var) {
+            roots.push(PathBuf::from(val));
+        }
+    }
+    roots.push(PathBuf::from(r"C:\"));
+    for root in roots {
+        for sub in subpaths {
+            let candidate = root.join(sub);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn find_in_windows_dirs(_subpaths: &[&str]) -> Option<PathBuf> {
+    None
+}
+
+fn detect_dgvoodoo(override_path: &Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(p) = override_path
+        && (p.is_dir() || p.is_file()) {
+            return Some(if p.is_file() {
+                p.parent().unwrap_or(p).to_path_buf()
+            } else {
+                p.clone()
+            });
+        }
+    #[cfg(windows)]
+    {
+        for var in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA", "USERPROFILE"] {
+            if let Some(val) = std::env::var_os(var) {
+                let root = PathBuf::from(val);
+                for sub in ["dgVoodoo2", r"Programs\dgVoodoo2", r"Tools\dgVoodoo2"] {
+                    let cand = root.join(sub);
+                    if cand.join("MS").join("x86").is_dir() || cand.join("dgVoodooCpl.exe").is_file() {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+        let c_root = PathBuf::from(r"C:\dgVoodoo2");
+        if c_root.join("MS").join("x86").is_dir() || c_root.join("dgVoodooCpl.exe").is_file() {
+            return Some(c_root);
+        }
+    }
+    None
 }
 
 pub fn find_in_path(names: &[&str]) -> Option<PathBuf> {
@@ -112,40 +215,63 @@ fn detect_screenshot_tool() -> Option<(String, PathBuf)> {
                 return Some((name.to_owned(), path));
             }
         }
+        None
     }
-    None
+    #[cfg(windows)]
+    {
+        Some(("Windows Capture".to_owned(), PathBuf::from("powershell.exe")))
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        None
+    }
 }
 
 /// Best-effort primary display resolution detection (for sensible default output resolution).
 fn detect_display_resolution() -> Option<(u32, u32)> {
     #[cfg(target_os = "linux")]
     {
-        if let Some(xrandr) = find_in_path(&["xrandr"]) {
-            if let Ok(out) = std::process::Command::new(xrandr).arg("--current").output() {
+        if let Some(xrandr) = find_in_path(&["xrandr"])
+            && let Ok(out) = std::process::Command::new(xrandr).arg("--current").output() {
                 let text = String::from_utf8_lossy(&out.stdout);
                 for line in text.lines() {
-                    if line.contains('*') {
-                        if let Some(tok) = line.split_whitespace().next() {
-                            if let Some((w, h)) = tok.split_once('x') {
-                                if let (Ok(w), Ok(h)) = (w.parse::<u32>(), h.parse::<u32>()) {
-                                    if w >= 640 && h >= 480 {
+                    if line.contains('*')
+                        && let Some(tok) = line.split_whitespace().next()
+                            && let Some((w, h)) = tok.split_once('x')
+                                && let (Ok(w), Ok(h)) = (w.parse::<u32>(), h.parse::<u32>())
+                                    && w >= 640 && h >= 480 {
                                         return Some((w, h));
                                     }
-                                }
-                            }
-                        }
-                    }
                 }
             }
+        None
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetSystemMetrics(n_index: i32) -> i32;
+        }
+        let w = unsafe { GetSystemMetrics(0) };
+        let h = unsafe { GetSystemMetrics(1) };
+        if w >= 640 && h >= 480 {
+            Some((w as u32, h as u32))
+        } else {
+            None
         }
     }
-    None
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        None
+    }
 }
 
-/// Human-friendly install hint for Linux distros / Windows.
+/// Human-friendly install hint for Linux distros / Windows 11.
 pub fn install_hint(tool: &str) -> &'static str {
     if cfg!(windows) {
         match tool {
+            "dgVoodoo 2" => "Download from dege.freeweb.hu/dgVoodoo2 (extract to C:\\dgVoodoo2)",
+            "Magpie" => "winget install Blinue.Magpie",
             "DOSBox" => "winget install DOSBox-Staging.DOSBox-Staging",
             "DuckStation" => "Download from duckstation.org",
             "PCSX2" => "Download from pcsx2.net",

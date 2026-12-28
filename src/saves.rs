@@ -31,14 +31,13 @@ pub fn list(slug: &str) -> Vec<Snapshot> {
             continue;
         }
         let meta_path = dir.join("snapshot.json");
-        if let Ok(bytes) = std::fs::read(&meta_path) {
-            if let Ok(mut snap) = serde_json::from_slice::<Snapshot>(&bytes) {
+        if let Ok(bytes) = std::fs::read(&meta_path)
+            && let Ok(mut snap) = serde_json::from_slice::<Snapshot>(&bytes) {
                 snap.dir = dir;
                 out.push(snap);
             }
-        }
     }
-    out.sort_by(|a, b| b.created_unix.cmp(&a.created_unix));
+    out.sort_by_key(|a| std::cmp::Reverse(a.created_unix));
     out
 }
 
@@ -59,23 +58,33 @@ pub fn create(game: &GameEntry, label: &str) -> Result<Snapshot, String> {
 
     match game.manifest.platform {
         GamePlatform::WindowsPc | GamePlatform::Generic => {
-            let prefix = game
-                .wine_prefix
-                .clone()
-                .ok_or_else(|| "Launch the game at least once first so its Wine prefix exists.".to_owned())?;
-            source_root = prefix.clone();
-
-            // Back up HKCU registry where many classic Windows games store settings/saves.
-            let user_reg = prefix.join("user.reg");
-            if user_reg.is_file() {
-                if let Ok(sz) = copy_file_counted(&user_reg, &data_dest.join("user.reg")) {
-                    files += 1;
-                    bytes += sz;
-                }
+            #[cfg(windows)]
+            {
+                let root = game
+                    .save_root()
+                    .ok_or_else(|| "Install or launch the game once first so its save folder exists.".to_owned())?;
+                source_root = root.clone();
+                copy_tree_filtered(&root, &root, &data_dest, is_save_data_file, &mut files, &mut bytes)?;
             }
-            let drive_c = prefix.join("drive_c");
-            if drive_c.is_dir() {
-                copy_wine_saves(&drive_c, &drive_c, &data_dest.join("drive_c"), &mut files, &mut bytes)?;
+            #[cfg(not(windows))]
+            {
+                let prefix = game
+                    .wine_prefix
+                    .clone()
+                    .ok_or_else(|| "Launch the game at least once first so its Wine prefix exists.".to_owned())?;
+                source_root = prefix.clone();
+
+                // Back up HKCU registry where many classic Windows games store settings/saves.
+                let user_reg = prefix.join("user.reg");
+                if user_reg.is_file()
+                    && let Ok(sz) = copy_file_counted(&user_reg, &data_dest.join("user.reg")) {
+                        files += 1;
+                        bytes += sz;
+                    }
+                let drive_c = prefix.join("drive_c");
+                if drive_c.is_dir() {
+                    copy_wine_saves(&drive_c, &drive_c, &data_dest.join("drive_c"), &mut files, &mut bytes)?;
+                }
             }
         }
         GamePlatform::DosPc => {
@@ -142,7 +151,24 @@ pub fn delete(snap: &Snapshot) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn is_save_data_file(path: &Path) -> bool {
+    let Ok(meta) = path.metadata() else { return false };
+    if meta.len() > 8 * 1024 * 1024 {
+        return false;
+    }
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    !matches!(
+        ext.as_str(),
+        "exe" | "dll" | "cab" | "msi" | "bik" | "bk2" | "smk" | "avi" | "mpg" | "mp4" | "wav" | "mp3" | "ogg" | "iso" | "pak"
+    )
+}
+
 /// Copies save files from a Wine `drive_c/` while skipping the Windows OS directory and large media/binaries.
+#[cfg(not(windows))]
 fn copy_wine_saves(
     root: &Path,
     cur: &Path,
