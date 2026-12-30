@@ -14,6 +14,12 @@ mod screenshots;
 mod shell;
 mod theme;
 mod tools;
+#[cfg(not(windows))]
+mod wine;
+// Built separately by build.rs; part of this program only for its tests.
+#[cfg(all(test, target_os = "linux"))]
+#[allow(dead_code)]
+mod virtual_cd;
 
 use eframe::egui;
 use std::path::PathBuf;

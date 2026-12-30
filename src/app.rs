@@ -198,10 +198,15 @@ impl App {
         }
         let game = self.games[idx].clone();
         let profile = self.settings.effective_profile(game.slug());
+        // A game that is not installed yet runs its installer first, on the normal desktop.
+        let install_first = mode == LaunchMode::Play && launcher::needs_install(&game, &profile);
+        let mode = if install_first { LaunchMode::Install } else { mode };
         match launcher::build_plan(&game, &profile, &self.tools, mode) {
             Ok(plan) => match launcher::spawn(&game, mode, plan, ctx) {
-                Ok(session) => {
-                    self.toast(ToastLevel::Info, format!("Starting {}", game.title()));
+                Ok(mut session) => {
+                    session.then_play = install_first;
+                    let doing = if install_first { "Installing" } else { "Starting" };
+                    self.toast(ToastLevel::Info, format!("{doing} {}", game.title()));
                     self.running = Some(session);
                 }
                 Err(e) => self.toast(ToastLevel::Error, e),
@@ -288,7 +293,7 @@ impl App {
         self.shot_textures.get(path).and_then(|o| o.clone())
     }
 
-    fn poll_running(&mut self) {
+    fn poll_running(&mut self, ctx: &egui::Context) {
         let finished = self.running.as_ref().is_some_and(|r| !r.is_running());
         if !finished {
             return;
@@ -296,7 +301,7 @@ impl App {
         let Some(session) = self.running.take() else { return };
         self.last_log = session.log_snapshot();
         let elapsed = session.elapsed_secs();
-        let exit = session.exit_code.lock().ok().and_then(|g| *g);
+        let exit = session.exit_code.lock().ok().and_then(|g| *g).filter(|_| !session.was_cancelled());
 
         if session.mode == LaunchMode::Play && !self.demo_mode {
             let meta = self.settings.meta_mut(&session.slug);
@@ -311,6 +316,18 @@ impl App {
                 let dir = self.games[pos].dir.clone();
                 if let Some(refreshed) = library::load_game_dir(&dir) {
                     self.games[pos] = refreshed;
+                }
+                if session.then_play && !session.was_cancelled() && !self.games[pos].copy_protected {
+                    if self.games[pos].installed_exe.is_some() {
+                        self.selected = Some(pos);
+                        self.launch_selected(LaunchMode::Play, ctx.clone());
+                    } else {
+                        self.toast(
+                            ToastLevel::Warning,
+                            format!("{} was not installed — check the launch log if you finished its installer", session.title),
+                        );
+                    }
+                    return;
                 }
             }
         match exit {
@@ -371,7 +388,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.now = ctx.input(|i| i.time);
         self.apply_looks(&ctx);
-        self.poll_running();
+        self.poll_running(&ui.ctx().clone());
 
         // Support dropping game folders onto the window
         let dropped: Vec<PathBuf> = ctx.input(|i| {

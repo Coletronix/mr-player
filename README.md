@@ -45,5 +45,12 @@ cargo test
 Optional Linux enhancements:
 
 ```bash
-sudo apt install wine gamescope mangohud vkbasalt gamemode dosbox-staging
+sudo apt install wine winetricks gamescope mangohud vkbasalt gamemode dosbox-staging
 ```
+
+## SafeDisc games on Linux
+
+SafeDisc checks for errors pressed into the original disc, which an ISO cannot hold. If the game folder has a
+`bad-sectors.txt` listing them (`first last` sector per line), Mr. Player shows the ISO to Wine as a CD drive with those
+errors and the game's own check can pass. The first launch downloads
+[SafeDiscShim](https://github.com/RibShark/SafeDiscShim) (GPL-3.0) in place of SafeDisc's Windows driver; this needs `curl`.

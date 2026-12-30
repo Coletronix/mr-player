@@ -51,6 +51,12 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     column(&mut body, "game page", 940.0, |ui| {
         header(app, ui, idx);
         ui.add_space(12.0);
+        if app.games[idx].copy_protected
+            && app.settings.effective_profile(app.games[idx].slug()).custom_exe.as_deref().is_none_or(|s| s.trim().is_empty())
+        {
+            kit::notice(ui, icons::WARNING, t().warning, crate::launcher::COPY_PROTECTED);
+            ui.add_space(12.0);
+        }
         segmented(ui, &mut app.game_tab, &TABS);
         ui.add_space(10.0);
 
@@ -448,8 +454,8 @@ fn graphics_tab(app: &mut App, ui: &mut Ui, idx: usize) {
                     switch(
                         ui,
                         &mut profile.wine_virtual_desktop,
-                        "Wine virtual desktop (when not using Gamescope)",
-                        "Prevents resolution-switch glitches in Win98/XP era games",
+                        "Wine virtual desktop",
+                        "Lets Win98/XP era games switch to their own resolution, with or without Gamescope",
                     );
                     switch(
                         ui,
@@ -463,7 +469,7 @@ fn graphics_tab(app: &mut App, ui: &mut Ui, idx: usize) {
                         Some(true) => 1u8,
                         Some(false) => 2u8,
                     };
-                    if segmented(ui, &mut vid_choice, &[(0, "Auto"), (1, "Skip (fix black stall)"), (2, "Enable videos")]) {
+                    if segmented(ui, &mut vid_choice, &[(0, "Auto (on)"), (1, "Skip videos"), (2, "Enable videos")]) {
                         profile.wine_disable_quartz = match vid_choice {
                             1 => Some(true),
                             2 => Some(false),
