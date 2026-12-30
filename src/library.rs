@@ -76,6 +76,14 @@ pub struct GameEntry {
     pub size_bytes: u64,
     pub wine_prefix: Option<PathBuf>,
     pub installed_exe: Option<String>,
+    /// Arguments the installer's shortcut passes to `installed_exe`.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub installed_args: String,
+    /// The installed program has SafeDisc copy protection, which cannot pass its check here.
+    pub copy_protected: bool,
+    /// Which sectors of a SafeDisc game's disc are unreadable. With this list its check can pass.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub bad_sectors: Option<PathBuf>,
     pub demo: bool,
 }
 
@@ -237,6 +245,25 @@ pub fn load_game_dir(dir: &Path) -> Option<GameEntry> {
 
     let has_disc_dir = dir.join(manifest.disc_dir.as_deref().unwrap_or("disc")).is_dir();
     let (wine_prefix, installed_exe) = find_wine_state(dir, &manifest.slug);
+    #[cfg(not(windows))]
+    let (installed_exe, installed_args, copy_protected) = match &wine_prefix {
+        Some(prefix) => {
+            // The installer's own shortcut is a better guide than the recorded program: Mr. Ripper's
+            // play.sh records the largest one, which can be a level editor or a 3D helper.
+            let game = crate::wine::from_shortcuts(prefix, &manifest.title)
+                .or_else(|| installed_exe.map(|exe| crate::wine::InstalledGame { exe, args: String::new() }))
+                .or_else(|| crate::wine::find_installed_game(prefix, &manifest.title));
+            let protected = game.as_ref().is_some_and(|g| crate::wine::is_safedisc(&prefix.join("drive_c").join(&g.exe)));
+            let (exe, args) = game.map(|g| (g.exe, g.args)).unzip();
+            (exe, args.unwrap_or_default(), protected)
+        }
+        None => (installed_exe, String::new(), false),
+    };
+    #[cfg(windows)]
+    let (installed_args, copy_protected) = (String::new(), false);
+    let bad_sectors = Some(dir.join("bad-sectors.txt"))
+        .filter(|list| cfg!(target_os = "linux") && copy_protected && iso_path.is_some() && list.is_file());
+    let copy_protected = copy_protected && bad_sectors.is_none();
     let size_bytes = folder_size(dir, 0);
 
     Some(GameEntry {
@@ -248,6 +275,9 @@ pub fn load_game_dir(dir: &Path) -> Option<GameEntry> {
         size_bytes,
         wine_prefix,
         installed_exe,
+        installed_args,
+        copy_protected,
+        bad_sectors,
         demo: false,
     })
 }

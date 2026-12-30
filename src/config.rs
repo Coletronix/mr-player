@@ -188,8 +188,8 @@ impl Upscaler {
         match self {
             Self::Auto | Self::Fsr => "fsr",
             Self::Nis => "nis",
-            Self::Integer => "integer",
-            Self::Nearest => "nearest",
+            // Integer is one of Gamescope's scalers (-S), not a filter.
+            Self::Integer | Self::Nearest => "nearest",
             Self::Linear => "linear",
         }
     }

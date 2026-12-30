@@ -37,20 +37,34 @@ pub struct LogLine {
     pub text: String,
 }
 
+/// Shown instead of starting a SafeDisc game, which would only crash.
+pub const COPY_PROTECTED: &str = "This game has SafeDisc copy protection, which looks for errors pressed into the original \
+    disc. This copy does not say where they are, so the game would not start. On Linux, ripping the disc again with a \
+    current Mr. Ripper fixes that. An unprotected version can be set as the custom executable under Disc & Files.";
+
 /// A live running game session tracked by the UI.
 pub struct RunningSession {
     pub slug: String,
     pub title: String,
     pub mode: LaunchMode,
     pub started: Instant,
+    /// Start the game once this installer has finished.
+    pub then_play: bool,
     pub logs: Arc<Mutex<Vec<LogLine>>>,
     pub finished: Arc<AtomicBool>,
     pub exit_code: Arc<Mutex<Option<i32>>>,
     cancelled: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
+    /// Wine and the prefix it runs in. The child is only a wrapper, so stopping it is not enough.
+    #[cfg(not(windows))]
+    wine: Option<(PathBuf, PathBuf)>,
 }
 
 impl RunningSession {
+    pub fn was_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
     pub fn is_running(&self) -> bool {
         !self.finished.load(Ordering::Relaxed)
     }
@@ -65,6 +79,10 @@ impl RunningSession {
             && let Some(child) = guard.as_mut() {
                 let _ = child.kill();
             }
+        #[cfg(not(windows))]
+        if let Some((wine, prefix)) = &self.wine {
+            crate::wine::kill_all(wine, prefix);
+        }
     }
 
     pub fn log_snapshot(&self) -> Vec<LogLine> {
@@ -80,20 +98,52 @@ pub struct LaunchPlan {
     pub cwd: PathBuf,
     pub env: BTreeMap<String, String>,
     pub notes: Vec<String>,
+    #[cfg_attr(windows, allow(dead_code))]
     pub wine_reg_tweaks: Option<WineTweaks>,
 }
 
+/// `LD_PRELOAD` with this library added to whatever the user already preloads.
+#[cfg(not(windows))]
+fn preload_with(library: &Path) -> String {
+    match std::env::var("LD_PRELOAD") {
+        Ok(others) if !others.is_empty() => format!("{}:{others}", library.display()),
+        _ => library.display().to_string(),
+    }
+}
+
+/// Work done in a game's Wine prefix before and after its program runs.
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
+#[cfg_attr(windows, allow(dead_code))]
 pub struct WineTweaks {
     pub wine_bin: PathBuf,
     pub prefix: PathBuf,
+    pub title: String,
     pub disc_dir: Option<PathBuf>,
     pub iso_path: Option<PathBuf>,
+    /// The game checks its disc with SafeDisc, so its prefix needs the replacement driver.
+    pub safedisc: bool,
     pub volume_label: String,
+    /// Windows version a new prefix starts with.
+    pub initial_version: String,
     pub compat_version: Option<String>,
     pub msaa_samples: Option<u32>,
     pub anisotropy: u32,
+    /// The installed program about to run, checked for components Wine lacks.
+    pub game_exe: Option<PathBuf>,
+    /// Look for the installed game afterwards and record it.
+    pub detect_after: bool,
+    /// The program runs on Gamescope's private display, which goes away with it.
+    pub private_display: bool,
+}
+
+/// Whether playing this game means running its disc's installer first.
+pub fn needs_install(game: &GameEntry, profile: &LaunchProfile) -> bool {
+    cfg!(not(windows))
+        && matches!(game.manifest.platform, GamePlatform::WindowsPc | GamePlatform::Generic)
+        && game.has_disc_dir
+        && game.installed_exe.is_none()
+        && game.manifest.installer.is_some()
+        && profile.custom_exe.as_deref().is_none_or(|s| s.trim().is_empty())
 }
 
 /// Builds a launch plan for any Mr. Ripper game + profile + detected system tools.
@@ -125,8 +175,6 @@ fn build_windows_plan(
 ) -> Result<LaunchPlan, String> {
     let mut env = BTreeMap::new();
     let mut notes = Vec::new();
-    #[cfg(not(windows))]
-    let mut wine_reg_tweaks = None;
 
     #[cfg(windows)]
     {
@@ -239,140 +287,163 @@ fn build_windows_plan(
             env.insert("vblank_mode".into(), "0".into());
         }
 
-        // Preserve existing Wine prefix if Mr. Ripper already initialized one
-        if let Some(prefix) = &game.wine_prefix {
-            let disc_dir = game.has_disc_dir.then(|| {
-                game.dir
-                    .join(game.manifest.disc_dir.as_deref().unwrap_or("disc"))
-            });
-            wine_reg_tweaks = Some(WineTweaks {
-                wine_bin: wine.clone(),
-                prefix: prefix.clone(),
-                disc_dir,
-                iso_path: game.iso_path.clone(),
-                volume_label: game.manifest.volume_label.clone(),
-                compat_version: profile.win_compat.wine_value().map(str::to_owned),
-                msaa_samples: profile.anti_aliasing.msaa_samples(),
-                anisotropy: profile.anisotropic.level(),
-            });
+        env.insert("WINEDLLOVERRIDES".into(), crate::wine::OVERRIDES.into());
+        env.insert("WINEDEBUG".into(), "-all,err+module,err+ole,err+system".into());
+
+        let custom = profile.custom_exe.as_deref().map(str::trim).filter(|s| !s.is_empty() && mode == LaunchMode::Play);
+        if mode == LaunchMode::Play && custom.is_none() && game.copy_protected {
+            return Err(COPY_PROTECTED.into());
         }
 
-        // Compute base inner command:
-        // 1) Custom executable override
-        // 2) Already-installed game in an existing Wine prefix (including ~/.local/share/mr-ripper/games/<slug>/prefix)
-        // 3) Fallback to Mr. Ripper's play.sh (first-time setup, installer, autorun menu, reset)
         let use_gamescope = mode == LaunchMode::Play && profile.use_gamescope && tools.gamescope.is_some();
-        let mut launch_cwd = game.dir.clone();
+        let prefix = game
+            .wine_prefix
+            .clone()
+            .unwrap_or_else(|| crate::wine::new_prefix_path(&game.dir, game.slug()));
+        let drive_c = prefix.join("drive_c");
+        let disc_dir = game
+            .has_disc_dir
+            .then(|| game.dir.join(game.manifest.disc_dir.as_deref().unwrap_or("disc")));
+        let mut tweaks = WineTweaks {
+            wine_bin: wine.clone(),
+            prefix: prefix.clone(),
+            title: game.title().to_owned(),
+            disc_dir: disc_dir.clone(),
+            iso_path: game.iso_path.clone(),
+            safedisc: false,
+            volume_label: game.manifest.volume_label.clone(),
+            initial_version: game.manifest.win_compat.clone(),
+            compat_version: profile.win_compat.wine_value().map(str::to_owned),
+            msaa_samples: profile.anti_aliasing.msaa_samples(),
+            anisotropy: profile.anisotropic.level(),
+            game_exe: None,
+            detect_after: false,
+            private_display: use_gamescope,
+        };
+        env.insert("WINEPREFIX".into(), prefix.display().to_string());
+        notes.push(format!("Wine prefix: {}", prefix.display()));
 
-        let (inner_prog, mut inner_args) = if let Some(custom) = profile
-            .custom_exe
-            .as_deref()
-            .filter(|s| !s.trim().is_empty() && mode == LaunchMode::Play)
-        {
-            if let Some(prefix) = &game.wine_prefix {
-                env.insert("WINEPREFIX".into(), prefix.display().to_string());
+        let mut launch_cwd = game.dir.clone();
+        let mut args: Vec<String> = Vec::new();
+        let installed = game.installed_exe.as_ref().filter(|exe| drive_c.join(exe).is_file());
+        let program_on_disc = match mode {
+            LaunchMode::AutorunMenu => game.manifest.autorun.as_ref(),
+            LaunchMode::Install | LaunchMode::ResetPrefix => {
+                game.manifest.installer.as_ref().or(game.manifest.autorun.as_ref()).or(game.manifest.executable.as_ref())
             }
-            let mut args = Vec::new();
-            if !use_gamescope && profile.wine_virtual_desktop && profile.window_mode == WindowMode::Windowed {
-                args.push("explorer".into());
-                args.push(format!(
-                    "/desktop={},{}x{}",
-                    game.slug(),
-                    profile.internal_width.max(320),
-                    profile.internal_height.max(240)
-                ));
-            }
-            args.push(custom.to_owned());
-            args.extend(split_args(&profile.extra_args));
+            // A disc without an installer runs its game straight from the disc.
+            LaunchMode::Play if game.manifest.installer.is_none() => game.manifest.executable.as_ref(),
+            _ => None,
+        };
+
+        let exe = if mode == LaunchMode::Winecfg {
+            args.push("winecfg".into());
+            None
+        } else if let Some(custom) = custom {
+            let path = Path::new(custom);
             notes.push(format!("Custom executable: {custom}"));
-            (wine, args)
-        } else if mode == LaunchMode::Winecfg
-            && let Some(prefix) = &game.wine_prefix
-        {
-            env.insert("WINEPREFIX".into(), prefix.display().to_string());
-            notes.push(format!("Winecfg for {}", prefix.display()));
-            (wine, vec!["winecfg".into()])
-        } else if mode == LaunchMode::Play
-            && let (Some(prefix), Some(rel_exe)) = (&game.wine_prefix, &game.installed_exe)
-            && prefix.join("drive_c").join(rel_exe).is_file()
-        {
-            // Launch the already-installed game directly in its Wine prefix (updating D: CD-ROM symlinks first).
-            let exe_full = prefix.join("drive_c").join(rel_exe);
-            if let Some(parent) = exe_full.parent() {
+            if path.is_absolute() {
+                if let Some(parent) = path.parent() {
+                    launch_cwd = parent.to_path_buf();
+                }
+                tweaks.game_exe = Some(path.to_path_buf());
+                Some(crate::wine::windows_path(&prefix, path))
+            } else {
+                Some(custom.to_owned())
+            }
+        } else if mode == LaunchMode::Play && let Some(rel_exe) = installed {
+            let path = drive_c.join(rel_exe);
+            if let Some(parent) = path.parent() {
                 launch_cwd = parent.to_path_buf();
             }
-            env.insert("WINEPREFIX".into(), prefix.display().to_string());
-            env.insert("WINEDEBUG".into(), "-all".into());
-
-            // Match Mr. Ripper's DirectShow/Quartz video skip default for Win98 games unless overridden
-            let disable_quartz = profile
-                .wine_disable_quartz
-                .unwrap_or_else(|| game.manifest.win_compat.eq_ignore_ascii_case("win98"));
-            if disable_quartz {
-                env.insert("WINEDLLOVERRIDES".into(), "quartz=d".into());
-            }
-
-            let win_exe = format!("C:\\{}", rel_exe.replace('/', "\\"));
-            let mut args = Vec::new();
-            let want_vdesktop = !use_gamescope
-                && (profile.wine_virtual_desktop || profile.window_mode == WindowMode::Windowed);
-            if want_vdesktop {
-                args.push("explorer".into());
-                args.push(format!(
-                    "/desktop={},{}x{}",
-                    game.slug(),
-                    profile.internal_width.max(320),
-                    profile.internal_height.max(240)
-                ));
-            }
-            args.push(win_exe);
-            args.extend(split_args(&profile.extra_args));
             notes.push(format!("Launching installed game: {rel_exe}"));
-            notes.push(format!("Wine prefix: {}", prefix.display()));
+            if let (Some(iso), Some(bad)) = (&game.iso_path, &game.bad_sectors) {
+                let library = crate::wine::virtual_cd_library()?;
+                notes.push("SafeDisc: the game's disc check reads the disc image as a CD drive".into());
+                env.insert("LD_PRELOAD".into(), preload_with(&library));
+                env.insert("MRPLAYER_CD_IMAGE".into(), iso.display().to_string());
+                env.insert("MRPLAYER_CD_BAD_SECTORS".into(), bad.display().to_string());
+                env.insert("SAFEDISCSHIM_LOGLEVEL".into(), "none".into());
+                tweaks.safedisc = true;
+                // The replacement driver stands in for the one of Windows NT and later.
+                tweaks.compat_version.get_or_insert_with(|| "winxp".into());
+            }
+            tweaks.game_exe = Some(path.clone());
+            Some(crate::wine::windows_path(&prefix, &path))
+        } else if let (Some(disc), Some(rel)) = (&disc_dir, program_on_disc) {
+            launch_cwd = disc.join(rel).parent().unwrap_or(disc).to_path_buf();
+            tweaks.detect_after = mode != LaunchMode::Play;
+            Some(format!("D:\\{}", rel.replace('/', "\\")))
+        } else if mode == LaunchMode::Play && game.manifest.installer.is_some() && disc_dir.is_some() {
+            return Err(format!("{} is not installed yet. Run the disc installer first.", game.title()));
+        } else {
+            None
+        };
+
+        let (inner_prog, mut inner_args) = if let Some(exe) = exe {
+            if mode == LaunchMode::Play {
+                // Old games ask for a video mode of their own and give up when they cannot have it.
+                // A Wine desktop grants any mode up to the size of the screen, also in Gamescope,
+                // which itself offers only one.
+                if profile.wine_virtual_desktop || (!use_gamescope && profile.window_mode == WindowMode::Windowed) {
+                    args.push("explorer".into());
+                    args.push(format!(
+                        "/desktop={},{}x{}",
+                        game.slug(),
+                        profile.internal_width.max(320),
+                        profile.internal_height.max(240)
+                    ));
+                }
+                if profile.wine_disable_quartz == Some(true) {
+                    env.insert("WINEDLLOVERRIDES".into(), format!("{};quartz=d", crate::wine::OVERRIDES));
+                }
+                args.push(exe);
+                if custom.is_none() {
+                    args.extend(split_args(&game.installed_args));
+                }
+                args.extend(split_args(&profile.extra_args));
+            } else {
+                args.push(exe);
+            }
+            (wine, args)
+        } else if mode == LaunchMode::Winecfg {
             (wine, args)
         } else {
+            // Only an ISO, no extracted files: Mr. Ripper's script knows how to mount it.
             let play_sh = game.dir.join("play.sh");
             if !play_sh.is_file() {
                 return Err(format!(
-                    "No play.sh found in {}. Set a custom executable in Disc & Files or re-rip with Mr. Ripper.",
+                    "No program to run was found in {}. Set a custom executable in Disc & Files or re-rip with Mr. Ripper.",
                     game.dir.display()
                 ));
             }
+            env.remove("WINEPREFIX");
             let mut args = vec![play_sh.display().to_string()];
             match mode {
-                LaunchMode::Play => {
-                    if use_gamescope {
-                        // Inside Gamescope, let the game run fullscreen so Gamescope upscales cleanly
-                        args.push("--fullscreen".into());
-                    } else if profile.window_mode == WindowMode::Fullscreen && !profile.wine_virtual_desktop {
-                        args.push("--fullscreen".into());
-                    } else if profile.wine_virtual_desktop || profile.window_mode == WindowMode::Windowed {
-                        args.push("--res".into());
-                        args.push(format!(
-                            "{}x{}",
-                            profile.internal_width.max(320),
-                            profile.internal_height.max(240)
-                        ));
-                    }
-                    if let Some(disable_q) = profile.wine_disable_quartz {
-                        args.push(if disable_q { "--no-video" } else { "--with-video" }.into());
-                    }
-                }
+                LaunchMode::Play if use_gamescope => args.push("--fullscreen".into()),
+                LaunchMode::Play | LaunchMode::Winecfg => {}
                 LaunchMode::Install => args.push("--install".into()),
                 LaunchMode::AutorunMenu => args.push("--menu".into()),
-                LaunchMode::Winecfg => args.push("--winecfg".into()),
                 LaunchMode::ResetPrefix => args.push("--reset".into()),
             }
             args.extend(split_args(&profile.extra_args));
             (PathBuf::from("bash"), args)
         };
+        // play.sh prepares the prefix itself.
+        let wine_reg_tweaks = (inner_prog != Path::new("bash")).then_some(tweaks);
 
         // Add vkBasalt / MangoHud / Gamescope / GameMode wrappers when playing
         if mode == LaunchMode::Play {
             apply_linux_enhancements(game, profile, tools, &mut env, &mut notes);
+            // The Wine desktop has the internal resolution; Gamescope's screen must have room for
+            // whichever mode the game then switches to, and scales the result.
+            let screen = (
+                profile.output_width.max(profile.internal_width),
+                profile.output_height.max(profile.internal_height),
+            );
             let (wrapped_prog, wrapped_args) =
-                wrap_linux_command(inner_prog, &mut inner_args, profile, tools, &mut notes);
-            apply_extra_env(&profile.extra_env, &mut env);
+                wrap_linux_command(inner_prog, &mut inner_args, profile, screen, tools, &mut notes);
+            apply_wine_env(&profile.extra_env, &mut env);
             return Ok(LaunchPlan {
                 program: wrapped_prog,
                 args: wrapped_args,
@@ -383,7 +454,7 @@ fn build_windows_plan(
             });
         }
 
-        apply_extra_env(&profile.extra_env, &mut env);
+        apply_wine_env(&profile.extra_env, &mut env);
         Ok(LaunchPlan {
             program: inner_prog,
             args: inner_args,
@@ -425,7 +496,7 @@ fn build_dos_plan(game: &GameEntry, profile: &LaunchProfile, tools: &Tools) -> R
     #[cfg(target_os = "linux")]
     {
         apply_linux_enhancements(game, profile, tools, &mut env, &mut notes);
-        let (prog, wrapped_args) = wrap_linux_command(dosbox, &mut args, profile, tools, &mut notes);
+        let (prog, wrapped_args) = wrap_linux_command(dosbox, &mut args, profile, internal_size(profile), tools, &mut notes);
         apply_extra_env(&profile.extra_env, &mut env);
         Ok(LaunchPlan {
             program: prog,
@@ -572,7 +643,7 @@ fn build_console_plan(game: &GameEntry, profile: &LaunchProfile, tools: &Tools) 
     #[cfg(target_os = "linux")]
     {
         apply_linux_enhancements(game, profile, tools, &mut env, &mut notes);
-        let (prog, wrapped_args) = wrap_linux_command(emu_bin, &mut args, profile, tools, &mut notes);
+        let (prog, wrapped_args) = wrap_linux_command(emu_bin, &mut args, profile, internal_size(profile), tools, &mut notes);
         apply_extra_env(&profile.extra_env, &mut env);
         Ok(LaunchPlan {
             program: prog,
@@ -675,10 +746,17 @@ fn apply_linux_enhancements(
 }
 
 #[cfg(target_os = "linux")]
+fn internal_size(profile: &LaunchProfile) -> (u32, u32) {
+    (profile.internal_width, profile.internal_height)
+}
+
+/// `screen` is the size of the screen the program sees inside Gamescope.
+#[cfg(target_os = "linux")]
 fn wrap_linux_command(
     inner_prog: PathBuf,
     inner_args: &mut Vec<String>,
     profile: &LaunchProfile,
+    screen: (u32, u32),
     tools: &Tools,
     notes: &mut Vec<String>,
 ) -> (PathBuf, Vec<String>) {
@@ -690,9 +768,9 @@ fn wrap_linux_command(
         if let Some(gs) = &tools.gamescope {
             let mut g_args = vec![
                 "-w".into(),
-                profile.internal_width.max(320).to_string(),
+                screen.0.max(320).to_string(),
                 "-h".into(),
-                profile.internal_height.max(240).to_string(),
+                screen.1.max(240).to_string(),
                 "-W".into(),
                 profile.output_width.max(640).to_string(),
                 "-H".into(),
@@ -877,8 +955,61 @@ fn generate_dosbox_conf(profile: &LaunchProfile, staging: bool, autoexec: &str) 
     )
 }
 
+/// Gets a prefix ready: creates it if needed, inserts the disc, applies settings and installs
+/// what the game lacks. Leaves nothing running, because Wine's background processes stay on the
+/// display they started on and would clash with a game that starts on Gamescope's.
+#[cfg(not(windows))]
+fn prepare_prefix(tweaks: &WineTweaks, logs: &Arc<Mutex<Vec<LogLine>>>) -> Result<(), String> {
+    use std::time::Duration;
+    let (wine, prefix) = (&tweaks.wine_bin, &tweaks.prefix);
+    if !prefix.join("drive_c/windows").is_dir() {
+        push_log(logs, LogKind::Info, "Creating the game's Wine prefix (first run only)…".into());
+        crate::wine::create_prefix(wine, prefix, &tweaks.initial_version)?;
+    }
+    // Before the settings below, because this changes the Windows version.
+    if tweaks.safedisc && crate::wine::lacks_safedisc_driver(prefix) {
+        push_log(logs, LogKind::Info, "Installing SafeDiscShim, which replaces the copy protection's old driver…".into());
+        crate::wine::install_safedisc_driver(wine, prefix)?;
+    }
+    apply_wine_reg_tweaks(tweaks, logs);
+    if let Some(exe) = &tweaks.game_exe
+        && crate::wine::lacks_media_player(prefix, exe)
+    {
+        push_log(logs, LogKind::Info, "Installing Windows Media Player's video control, which this game needs…".into());
+        if let Err(e) = crate::wine::install_media_player(wine, prefix) {
+            push_log(logs, LogKind::Warn, e);
+        }
+    }
+    if !crate::wine::wait_idle(wine, prefix, Some(Duration::from_secs(15))) {
+        push_log(logs, LogKind::Warn, "Something else is still running in this game's Wine prefix.".into());
+    }
+    Ok(())
+}
+
+/// After the program ends: waits for what it left running (installers hand over to a second
+/// process) and, after an installer, records the game it installed.
+#[cfg(not(windows))]
+fn finish_prefix(tweaks: &WineTweaks, logs: &Arc<Mutex<Vec<LogLine>>>) {
+    let (wine, prefix) = (&tweaks.wine_bin, &tweaks.prefix);
+    let limit = tweaks.private_display.then_some(std::time::Duration::from_secs(5));
+    if !crate::wine::wait_idle(wine, prefix, limit) {
+        crate::wine::kill_all(wine, prefix);
+    }
+    if !tweaks.detect_after {
+        return;
+    }
+    match crate::wine::find_installed_game(prefix, &tweaks.title) {
+        Some(game) => {
+            push_log(logs, LogKind::Info, format!("Installed game: {}", game.exe));
+            let _ = std::fs::write(crate::wine::record_root(prefix).join("mrr_launch_rel.txt"), format!("{}\n", game.exe));
+        }
+        None => push_log(logs, LogKind::Warn, "No installed game was found in the Wine prefix.".into()),
+    }
+}
+
 /// Refreshes CD-ROM drive symlinks (`d:` / `d::`) and applies Direct3D / Windows compatibility
 /// registry tweaks in a single fast `regedit` import.
+#[cfg(not(windows))]
 fn apply_wine_reg_tweaks(tweaks: &WineTweaks, logs: &Arc<Mutex<Vec<LogLine>>>) {
     if !tweaks.prefix.join("drive_c").is_dir() {
         return;
@@ -937,14 +1068,7 @@ fn apply_wine_reg_tweaks(tweaks: &WineTweaks, logs: &Arc<Mutex<Vec<LogLine>>>) {
     if std::fs::create_dir_all(&reg_dir).is_ok() {
         let reg_file = reg_dir.join("wine_tweaks.reg");
         if std::fs::write(&reg_file, reg).is_ok() {
-            let _ = Command::new(&tweaks.wine_bin)
-                .env("WINEPREFIX", &tweaks.prefix)
-                .env("WINEDEBUG", "-all")
-                .args(["regedit", "/s"])
-                .arg(&reg_file)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            let _ = crate::wine::helper(&tweaks.wine_bin, &tweaks.prefix).args(["regedit", "/s"]).arg(&reg_file).status();
         }
     }
 }
@@ -983,9 +1107,19 @@ pub fn spawn(
     let exit_t = Arc::clone(&exit_code);
     let child_t = Arc::clone(&child_slot);
 
+    #[cfg(not(windows))]
+    let wine = plan.wine_reg_tweaks.as_ref().map(|t| (t.wine_bin.clone(), t.prefix.clone()));
+
     std::thread::spawn(move || {
-        if let Some(tweaks) = &plan.wine_reg_tweaks {
-            apply_wine_reg_tweaks(tweaks, &logs_t);
+        #[cfg(not(windows))]
+        if let Some(tweaks) = &plan.wine_reg_tweaks
+            && let Err(e) = prepare_prefix(tweaks, &logs_t)
+        {
+            push_log(&logs_t, LogKind::Error, e);
+            write_last_log(&logs_t);
+            finished_t.store(true, Ordering::Relaxed);
+            ctx.request_repaint();
+            return;
         }
         if cancelled_t.load(Ordering::Relaxed) {
             push_log(&logs_t, LogKind::Warn, "Launch cancelled before start.".into());
@@ -1068,6 +1202,11 @@ pub fn spawn(
                     std::thread::sleep(std::time::Duration::from_millis(120));
                 };
 
+                #[cfg(not(windows))]
+                if let Some(tweaks) = &plan.wine_reg_tweaks {
+                    finish_prefix(tweaks, &logs_t);
+                }
+
                 if let Some(h) = out_handle {
                     let _ = h.join();
                 }
@@ -1110,11 +1249,14 @@ pub fn spawn(
         title: game.title().to_owned(),
         mode,
         started: Instant::now(),
+        then_play: false,
         logs,
         finished,
         exit_code,
         cancelled,
         child: child_slot,
+        #[cfg(not(windows))]
+        wine,
     })
 }
 
@@ -1223,6 +1365,18 @@ fn push_log(logs: &Arc<Mutex<Vec<LogLine>>>, kind: LogKind, text: String) {
     }
 }
 
+/// The user's variables, keeping Mr. Player's own DLL overrides unless they name the same DLL.
+#[cfg(not(windows))]
+fn apply_wine_env(raw: &str, env: &mut BTreeMap<String, String>) {
+    let ours = env.get("WINEDLLOVERRIDES").cloned().unwrap_or_default();
+    apply_extra_env(raw, env);
+    if let Some(value) = env.get_mut("WINEDLLOVERRIDES")
+        && *value != ours
+    {
+        *value = format!("{ours};{value}");
+    }
+}
+
 fn apply_extra_env(raw: &str, env: &mut BTreeMap<String, String>) {
     for token in raw.split_whitespace() {
         if let Some((k, v)) = token.split_once('=')
@@ -1294,6 +1448,9 @@ mod tests {
             size_bytes: 1000,
             wine_prefix: None,
             installed_exe: None,
+            installed_args: String::new(),
+            copy_protected: false,
+            bad_sectors: None,
             demo: false,
         };
         let mut profile = LaunchProfile::default();
@@ -1310,18 +1467,22 @@ mod tests {
         assert!(plan.args.iter().any(|a| a == "Graphics.Enhancements.MaxAnisotropy=4"));
     }
 
+    /// A Windows game installed in a Wine prefix, and the tools to run it.
     #[cfg(target_os = "linux")]
-    #[test]
-    fn wraps_gamescope_and_mangohud_for_windows_game() {
-        let tmp = std::env::temp_dir().join("mr-player-test-win");
-        let _ = std::fs::create_dir_all(&tmp);
-        std::fs::write(tmp.join("play.sh"), "#!/bin/sh\n").unwrap();
+    fn installed_game(name: &str) -> (GameEntry, Tools) {
+        let dir = std::env::temp_dir().join(format!("mr-player-{name}-{}", std::process::id()));
+        let prefix = dir.join("prefix");
+        let exe_dir = prefix.join("drive_c/Program Files/Game");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::write(exe_dir.join("Game.exe"), b"MZ").unwrap();
         let game = GameEntry {
-            dir: tmp.clone(),
+            dir,
             manifest: crate::library::GameManifest {
-                title: "Test PC Game".into(),
-                slug: "test-pc-game".into(),
+                title: "Installed Game".into(),
+                slug: "installed-game".into(),
                 platform: GamePlatform::WindowsPc,
+                installer: Some("Sub/Setup.exe".into()),
+                executable: Some("_ISDEL.EXE".into()),
                 win_compat: "win98".into(),
                 ..Default::default()
             },
@@ -1329,16 +1490,12 @@ mod tests {
             iso_path: None,
             has_disc_dir: true,
             size_bytes: 100,
-            wine_prefix: None,
-            installed_exe: None,
+            wine_prefix: Some(prefix),
+            installed_exe: Some("Program Files/Game/Game.exe".into()),
+            installed_args: "-cd".into(),
+            copy_protected: false,
+            bad_sectors: None,
             demo: false,
-        };
-        let profile = LaunchProfile {
-            use_gamescope: true,
-            upscaler: crate::config::Upscaler::Fsr,
-            hud: HudMode::Compact,
-            fps_limit: 60,
-            ..Default::default()
         };
         let tools = Tools {
             wine: Some(PathBuf::from("/usr/bin/wine")),
@@ -1346,52 +1503,107 @@ mod tests {
             mangohud: Some(PathBuf::from("/usr/bin/mangohud")),
             ..Default::default()
         };
+        (game, tools)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn value_after<'a>(plan: &'a LaunchPlan, flag: &str) -> Option<&'a str> {
+        let at = plan.args.iter().position(|a| a == flag)?;
+        plan.args.get(at + 1).map(String::as_str)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gamescope_leaves_room_for_the_games_own_video_mode() {
+        let (game, tools) = installed_game("gamescope");
+        let profile = LaunchProfile { hud: HudMode::Compact, ..Default::default() };
         let plan = build_plan(&game, &profile, &tools, LaunchMode::Play).unwrap();
         assert_eq!(plan.program, PathBuf::from("/usr/bin/gamescope"));
-        assert!(plan.args.contains(&"fsr".into()));
-        assert!(plan.args.contains(&"--fullscreen".into()));
+        // The screen inside is full size; the Wine desktop on it starts at the internal size.
+        assert_eq!((value_after(&plan, "-w"), value_after(&plan, "-h")), (Some("1920"), Some("1080")));
+        assert_eq!(value_after(&plan, "explorer"), Some("/desktop=installed-game,800x600"));
+        assert_eq!(value_after(&plan, "-F"), Some("fsr"));
         assert_eq!(plan.env.get("MANGOHUD").map(String::as_str), Some("1"));
-        assert_eq!(plan.env.get("LIBGL_DRI3_DISABLE").map(String::as_str), Some("1"));
-        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::remove_dir_all(&game.dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn integer_scaling_is_a_scaler_and_not_a_filter() {
+        let (game, tools) = installed_game("integer");
+        let mut profile = LaunchProfile::default();
+        profile.apply_preset(crate::config::QuickPreset::CrispRetro);
+        let plan = build_plan(&game, &profile, &tools, LaunchMode::Play).unwrap();
+        assert_eq!((value_after(&plan, "-S"), value_after(&plan, "-F")), (Some("integer"), Some("nearest")));
+        std::fs::remove_dir_all(&game.dir).unwrap();
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn launches_installed_wine_game_directly() {
-        let tmp = std::env::temp_dir().join("mr-player-test-installed");
-        let prefix = tmp.join("prefix");
-        let exe_dir = prefix.join("drive_c/Program Files/Game");
-        let _ = std::fs::create_dir_all(&exe_dir);
-        std::fs::write(exe_dir.join("Game.exe"), b"MZ").unwrap();
-        let game = GameEntry {
-            dir: tmp.clone(),
-            manifest: crate::library::GameManifest {
-                title: "Installed Game".into(),
-                slug: "installed-game".into(),
-                platform: GamePlatform::WindowsPc,
-                win_compat: "win98".into(),
-                ..Default::default()
-            },
-            icon_path: None,
-            iso_path: None,
-            has_disc_dir: true,
-            size_bytes: 100,
-            wine_prefix: Some(prefix.clone()),
-            installed_exe: Some("Program Files/Game/Game.exe".into()),
-            demo: false,
-        };
-        let profile = LaunchProfile::default();
-        let tools = Tools {
-            wine: Some(PathBuf::from("/usr/bin/wine")),
+        let (game, tools) = installed_game("direct");
+        let tools = Tools { gamescope: None, ..tools };
+        let plan = build_plan(&game, &LaunchProfile::default(), &tools, LaunchMode::Play).unwrap();
+        assert_eq!(plan.program, PathBuf::from("/usr/bin/wine"));
+        assert_eq!(plan.cwd, game.dir.join("prefix/drive_c/Program Files/Game"));
+        assert_eq!(plan.args[2..], [r"C:\Program Files\Game\Game.exe", "-cd"]);
+        // Videos stay on unless the user turns them off.
+        assert!(!plan.env["WINEDLLOVERRIDES"].contains("quartz"));
+        let skip = LaunchProfile {
+            wine_disable_quartz: Some(true),
+            extra_env: "WINEDLLOVERRIDES=ddraw=n,b".into(),
             ..Default::default()
         };
-        let plan = build_plan(&game, &profile, &tools, LaunchMode::Play).unwrap();
+        let plan = build_plan(&game, &skip, &tools, LaunchMode::Play).unwrap();
+        assert_eq!(plan.env["WINEDLLOVERRIDES"], "winemenubuilder.exe=d;quartz=d;ddraw=n,b");
+        std::fs::remove_dir_all(&game.dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn installs_from_the_disc_without_gamescope() {
+        let (mut game, tools) = installed_game("install");
+        let profile = LaunchProfile::default();
+        assert!(!needs_install(&game, &profile));
+        game.installed_exe = None;
+        assert!(needs_install(&game, &profile));
+        assert!(build_plan(&game, &profile, &tools, LaunchMode::Play).is_err());
+        let plan = build_plan(&game, &profile, &tools, LaunchMode::Install).unwrap();
         assert_eq!(plan.program, PathBuf::from("/usr/bin/wine"));
-        assert_eq!(plan.cwd, exe_dir);
-        assert_eq!(plan.env.get("WINEPREFIX").map(String::as_str), Some(prefix.to_str().unwrap()));
-        assert_eq!(plan.env.get("WINEDLLOVERRIDES").map(String::as_str), Some("quartz=d"));
-        assert!(plan.args.iter().any(|a| a == r"C:\Program Files\Game\Game.exe"));
-        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(plan.args, [r"D:\Sub\Setup.exe"]);
+        assert_eq!(plan.cwd, game.dir.join("disc/Sub"));
+        assert!(plan.wine_reg_tweaks.unwrap().detect_after);
+        std::fs::remove_dir_all(&game.dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn copy_protected_game_needs_a_custom_executable() {
+        let (mut game, tools) = installed_game("safedisc");
+        game.copy_protected = true;
+        let mut profile = LaunchProfile::default();
+        assert_eq!(build_plan(&game, &profile, &tools, LaunchMode::Play).unwrap_err(), COPY_PROTECTED);
+        profile.custom_exe = Some("/games/Unprotected.exe".into());
+        let plan = build_plan(&game, &profile, &tools, LaunchMode::Play).unwrap();
+        assert_eq!(plan.args.last().unwrap(), r"Z:\games\Unprotected.exe");
+        assert_eq!(plan.cwd, PathBuf::from("/games"));
+        std::fs::remove_dir_all(&game.dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn safedisc_game_with_its_bad_sectors_gets_a_virtual_cd() {
+        let (mut game, tools) = installed_game("safedisc-cd");
+        game.iso_path = Some("/games/Racers.iso".into());
+        game.bad_sectors = Some("/games/bad-sectors.txt".into());
+        let plan = build_plan(&game, &LaunchProfile::default(), &tools, LaunchMode::Play).unwrap();
+        assert!(plan.env["LD_PRELOAD"].contains("libmrplayer_cd.so"));
+        assert_eq!(plan.env["MRPLAYER_CD_IMAGE"], "/games/Racers.iso");
+        assert_eq!(plan.env["MRPLAYER_CD_BAD_SECTORS"], "/games/bad-sectors.txt");
+        let tweaks = plan.wine_reg_tweaks.unwrap();
+        assert!(tweaks.safedisc);
+        assert_eq!(tweaks.compat_version.as_deref(), Some("winxp"));
+        std::fs::remove_dir_all(&game.dir).unwrap();
     }
 
     #[test]

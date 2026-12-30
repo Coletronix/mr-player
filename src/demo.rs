@@ -26,6 +26,9 @@ pub fn fill(settings: &mut LauncherSettings) -> Vec<GameEntry> {
             size_bytes: 618_000_000,
             wine_prefix: Some(PathBuf::from("/home/connor/.local/share/mr-ripper/games/lego-island-2/prefix")),
             installed_exe: Some("Program Files/LEGO Media/Games/LEGO Island 2/LEGO Island 2.exe".into()),
+            installed_args: String::new(),
+            copy_protected: false,
+            bad_sectors: None,
             demo: true,
         },
         GameEntry {
@@ -49,6 +52,9 @@ pub fn fill(settings: &mut LauncherSettings) -> Vec<GameEntry> {
             size_bytes: 542_000_000,
             wine_prefix: None,
             installed_exe: None,
+            installed_args: String::new(),
+            copy_protected: false,
+            bad_sectors: None,
             demo: true,
         },
         GameEntry {
@@ -72,6 +78,9 @@ pub fn fill(settings: &mut LauncherSettings) -> Vec<GameEntry> {
             size_bytes: 684_000_000,
             wine_prefix: None,
             installed_exe: None,
+            installed_args: String::new(),
+            copy_protected: false,
+            bad_sectors: None,
             demo: true,
         },
         GameEntry {
@@ -95,6 +104,9 @@ pub fn fill(settings: &mut LauncherSettings) -> Vec<GameEntry> {
             size_bytes: 1_459_978_240,
             wine_prefix: None,
             installed_exe: None,
+            installed_args: String::new(),
+            copy_protected: false,
+            bad_sectors: None,
             demo: true,
         },
     ];
