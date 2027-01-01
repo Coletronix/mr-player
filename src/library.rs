@@ -37,7 +37,13 @@ impl GamePlatform {
 
     pub fn emulator_hint(self) -> &'static str {
         match self {
-            Self::WindowsPc => "Wine / native Windows + Gamescope, vkBasalt & MangoHud",
+            Self::WindowsPc => {
+                if cfg!(windows) {
+                    "Built-in Virtual CD-ROM + dgVoodoo 2 & Magpie (or optional VM runtime)"
+                } else {
+                    "Wine + Gamescope, vkBasalt & MangoHud"
+                }
+            }
             Self::DosPc => "DOSBox-Staging / DOSBox-X / DOSBox with CRT shaders & scaling",
             Self::PlayStation => "DuckStation or RetroArch with resolution upscaling",
             Self::PlayStation2 => "PCSX2 or RetroArch with HD upscaling & widescreen",
@@ -84,6 +90,10 @@ pub struct GameEntry {
     /// Which sectors of a SafeDisc game's disc are unreadable. With this list its check can pass.
     #[cfg_attr(windows, allow(dead_code))]
     pub bad_sectors: Option<PathBuf>,
+    /// True when this entry comes directly from a raw `.iso` / disc image file (no bundle folder needed).
+    pub standalone_iso: bool,
+    /// True when the raw disc image contains SafeDisc copy-protection files (`secdrv.sys`, `clcd32.dll`, etc.).
+    pub safedisc_on_disc: bool,
     pub demo: bool,
 }
 
@@ -114,6 +124,10 @@ impl GameEntry {
                         if let Some(parent) = p.parent().filter(|d| d.is_dir()) {
                             return Some(parent.to_path_buf());
                         }
+                    }
+                    let own_state = player_windows_state_dir(&self.manifest.slug);
+                    if own_state.is_dir() {
+                        return Some(own_state);
                     }
                     let state = windows_state_dir(&self.manifest.slug);
                     if state.is_dir() {
@@ -149,30 +163,68 @@ impl GameEntry {
     }
 }
 
-/// Scans all configured library folders for Mr. Ripper games.
+/// Returns true if `path` has a supported disc image file extension.
+pub fn is_disc_image(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let lower = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(lower.as_str(), "iso" | "chd" | "cue" | "bin" | "rvz" | "gcm" | "wbfs" | "cso")
+}
+
+/// Scans all standalone raw ISO files and configured library folders for games.
 pub fn scan_library(settings: &LauncherSettings) -> Vec<GameEntry> {
     let mut games = Vec::new();
     let mut seen_dirs = std::collections::BTreeSet::new();
+    let mut seen_isos = std::collections::BTreeSet::new();
 
+    let mut push_entry = |mut entry: GameEntry| {
+        if let Some(meta) = settings.games.get(entry.slug())
+            && let Some(override_plat) = meta.platform_override
+        {
+            entry.manifest.platform = override_plat;
+        }
+        let iso_key = entry
+            .iso_path
+            .as_ref()
+            .map(|p| normalize_key(p));
+        if let Some(ref k) = iso_key
+            && !seen_isos.insert(k.clone())
+        {
+            return;
+        }
+        if !entry.standalone_iso && !seen_dirs.insert(normalize_key(&entry.dir)) {
+            return;
+        }
+        games.push(entry);
+    };
+
+    // 1. Standalone raw disc images added directly by the user.
+    for iso in &settings.iso_files {
+        if is_disc_image(iso)
+            && let Some(entry) = load_iso_file(iso)
+        {
+            push_entry(entry);
+        }
+    }
+
+    // 2. Configured library folders (both game subfolders AND raw `.iso` files directly inside).
     for root in settings.library_dirs() {
         if !root.is_dir() {
             continue;
         }
-        // If the user added a single game folder directly, support that too.
         if root.join("game.json").is_file() {
-            if let Some(entry) = load_game_dir(&root)
-                && seen_dirs.insert(entry.dir.clone()) {
-                    games.push(entry);
-                }
+            if let Some(entry) = load_game_dir(&root) {
+                push_entry(entry);
+            }
             continue;
         }
         let Ok(read_dir) = std::fs::read_dir(&root) else { continue };
         for item in read_dir.flatten() {
             let path = item.path();
-            if !path.is_dir() {
-                continue;
-            }
-            // Skip hidden folders like `.Trash-1000`
             if path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -180,15 +232,99 @@ pub fn scan_library(settings: &LauncherSettings) -> Vec<GameEntry> {
             {
                 continue;
             }
-            if let Some(entry) = load_game_dir(&path)
-                && seen_dirs.insert(entry.dir.clone()) {
-                    games.push(entry);
+            if path.is_dir() {
+                if let Some(entry) = load_game_dir(&path) {
+                    push_entry(entry);
                 }
+            } else if is_disc_image(&path)
+                && let Some(entry) = load_iso_file(&path)
+            {
+                push_entry(entry);
+            }
         }
     }
 
     games.sort_by_key(|a| a.title().to_ascii_lowercase());
     games
+}
+
+fn normalize_key(path: &Path) -> String {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canonical.to_string_lossy().to_ascii_lowercase()
+}
+
+/// Loads a standalone raw `.iso` (or disc image) directly without needing `game.json`, `Play.ps1`, or `disc/`.
+pub fn load_iso_file(iso_path: &Path) -> Option<GameEntry> {
+    if !iso_path.is_file() {
+        return None;
+    }
+    let iso_info = crate::iso::inspect(iso_path);
+    let title = crate::iso::title_from_iso(iso_path, &iso_info.volume_label);
+    let slug = slugify(&title);
+    let parent = iso_path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+    let iso_name = iso_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    let manifest = GameManifest {
+        title,
+        slug: slug.clone(),
+        platform: iso_info.platform,
+        volume_label: iso_info.volume_label,
+        iso_file: iso_name,
+        disc_dir: None,
+        autorun: iso_info.autorun,
+        installer: iso_info.installer,
+        executable: iso_info.executable,
+        win_compat: String::new(),
+        has_audio_tracks: false,
+    };
+
+    // Extract embedded disc icon directly from the ISO into mr-player's cache so raw ISOs get real art!
+    let cache_dir = crate::config::data_dir().join("iso-cache").join(&slug);
+    let icon_path = crate::iso::extract_disc_icon(iso_path, iso_info.icon_entry.as_deref(), &cache_dir);
+
+    let size_bytes = iso_path.metadata().map(|m| m.len()).unwrap_or(0);
+    let (wine_prefix, installed_exe) = find_wine_state(&parent, &slug);
+    #[cfg(not(windows))]
+    let (installed_exe, installed_args, copy_protected) = match &wine_prefix {
+        Some(prefix) => {
+            let game = crate::wine::from_shortcuts(prefix, &manifest.title)
+                .or_else(|| installed_exe.map(|exe| crate::wine::InstalledGame { exe, args: String::new() }))
+                .or_else(|| crate::wine::find_installed_game(prefix, &manifest.title));
+            let protected = game
+                .as_ref()
+                .is_some_and(|g| crate::wine::is_safedisc(&prefix.join("drive_c").join(&g.exe)));
+            let (exe, args) = game.map(|g| (g.exe, g.args)).unzip();
+            (exe, args.unwrap_or_default(), protected)
+        }
+        None => (installed_exe, String::new(), false),
+    };
+    #[cfg(windows)]
+    let (installed_args, copy_protected) = (String::new(), false);
+
+    let sibling_bad = parent.join(format!("{slug}-bad-sectors.txt"));
+    let bad_sectors = Some(sibling_bad)
+        .filter(|list| cfg!(target_os = "linux") && copy_protected && list.is_file());
+    let copy_protected = copy_protected && bad_sectors.is_none();
+
+    Some(GameEntry {
+        dir: parent,
+        manifest,
+        icon_path,
+        iso_path: Some(iso_path.to_path_buf()),
+        has_disc_dir: false,
+        size_bytes,
+        wine_prefix,
+        installed_exe,
+        installed_args,
+        copy_protected,
+        bad_sectors,
+        standalone_iso: true,
+        safedisc_on_disc: iso_info.has_safedisc,
+        demo: false,
+    })
 }
 
 /// Loads a single Mr. Ripper game folder (with `game.json`, or fallback detection).
@@ -243,6 +379,34 @@ pub fn load_game_dir(dir: &Path) -> Option<GameEntry> {
         find_disc_image(dir)
     };
 
+    // Enrich metadata directly from the raw ISO when present (fills missing installer/autorun/SafeDisc/icon).
+    let iso_info = iso_path.as_deref().map(crate::iso::inspect);
+    let mut manifest = manifest;
+    if let Some(ref info) = iso_info {
+        if manifest.volume_label.is_empty() && !info.volume_label.is_empty() {
+            manifest.volume_label = info.volume_label.clone();
+        }
+        if manifest.autorun.is_none() {
+            manifest.autorun = info.autorun.clone();
+        }
+        if manifest.installer.is_none() {
+            manifest.installer = info.installer.clone();
+        }
+        if manifest.executable.is_none() {
+            manifest.executable = info.executable.clone();
+        }
+        if !manifest_path.is_file() && info.is_iso9660 {
+            manifest.platform = info.platform;
+        }
+    }
+
+    let icon_path = icon_path.or_else(|| {
+        let iso = iso_path.as_deref()?;
+        let info = iso_info.as_ref()?;
+        let cache_dir = crate::config::data_dir().join("iso-cache").join(&manifest.slug);
+        crate::iso::extract_disc_icon(iso, info.icon_entry.as_deref(), &cache_dir)
+    });
+
     let has_disc_dir = dir.join(manifest.disc_dir.as_deref().unwrap_or("disc")).is_dir();
     let (wine_prefix, installed_exe) = find_wine_state(dir, &manifest.slug);
     #[cfg(not(windows))]
@@ -264,6 +428,9 @@ pub fn load_game_dir(dir: &Path) -> Option<GameEntry> {
     let bad_sectors = Some(dir.join("bad-sectors.txt"))
         .filter(|list| cfg!(target_os = "linux") && copy_protected && iso_path.is_some() && list.is_file());
     let copy_protected = copy_protected && bad_sectors.is_none();
+    let safedisc_on_disc = iso_info.as_ref().is_some_and(|i| i.has_safedisc)
+        || dir.join("bad-sectors.txt").is_file()
+        || (has_disc_dir && dir.join("disc").join("secdrv.sys").is_file());
     let size_bytes = folder_size(dir, 0);
 
     Some(GameEntry {
@@ -278,6 +445,8 @@ pub fn load_game_dir(dir: &Path) -> Option<GameEntry> {
         installed_args,
         copy_protected,
         bad_sectors,
+        standalone_iso: false,
+        safedisc_on_disc,
         demo: false,
     })
 }
@@ -286,11 +455,15 @@ fn find_wine_state(dir: &Path, slug: &str) -> (Option<PathBuf>, Option<String>) 
     #[cfg(windows)]
     {
         let _ = dir;
-        let record = windows_state_dir(slug).join("launch.txt");
-        if let Ok(text) = std::fs::read_to_string(&record) {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() && Path::new(trimmed).is_file() {
-                return (None, Some(trimmed.to_owned()));
+        for record in [
+            player_windows_state_dir(slug).join("launch.txt"),
+            windows_state_dir(slug).join("launch.txt"),
+        ] {
+            if let Ok(text) = std::fs::read_to_string(&record) {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+                    return (None, Some(trimmed.to_owned()));
+                }
             }
         }
         (None, None)
@@ -329,7 +502,12 @@ fn find_wine_state(dir: &Path, slug: &str) -> (Option<PathBuf>, Option<String>) 
 }
 
 #[cfg(windows)]
-fn windows_state_dir(slug: &str) -> PathBuf {
+pub fn player_windows_state_dir(slug: &str) -> PathBuf {
+    crate::config::data_dir().join("games").join(slug)
+}
+
+#[cfg(windows)]
+pub fn windows_state_dir(slug: &str) -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(mr_ripper_data_dir);

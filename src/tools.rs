@@ -3,17 +3,28 @@ use crate::config::ToolPaths;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Default)]
-#[allow(dead_code)]
 pub struct Tools {
+    #[cfg_attr(windows, allow(dead_code))]
     pub wine: Option<PathBuf>,
+    #[cfg_attr(windows, allow(dead_code))]
     pub gamescope: Option<PathBuf>,
+    #[cfg_attr(windows, allow(dead_code))]
     pub mangohud: Option<PathBuf>,
+    #[cfg_attr(windows, allow(dead_code))]
     pub vkbasalt: bool,
+    #[cfg_attr(windows, allow(dead_code))]
     pub gamemoderun: Option<PathBuf>,
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub dgvoodoo: Option<PathBuf>,
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub magpie: Option<PathBuf>,
     pub dosbox: Option<PathBuf>,
     pub dosbox_is_staging: bool,
+    pub dosbox_x: Option<PathBuf>,
+    pub vboxmanage: Option<PathBuf>,
+    pub vbox_vms: Vec<String>,
+    pub box86: Option<PathBuf>,
+    pub qemu: Option<PathBuf>,
     pub duckstation: Option<PathBuf>,
     pub pcsx2: Option<PathBuf>,
     pub ppsspp: Option<PathBuf>,
@@ -49,6 +60,27 @@ impl Tools {
             .as_ref()
             .and_then(|p| p.to_string_lossy().to_ascii_lowercase().contains("staging").then_some(()))
             .is_some();
+        let dosbox_x = pick(
+            &overrides.dosbox_x,
+            &["dosbox-x"],
+            &[r"DOSBox-X\dosbox-x.exe", r"dosbox-x\dosbox-x.exe"],
+        );
+        let vboxmanage = pick(
+            &overrides.vboxmanage,
+            &["VBoxManage", "vboxmanage"],
+            &[r"Oracle\VirtualBox\VBoxManage.exe"],
+        );
+        let vbox_vms = vboxmanage.as_deref().map(list_vbox_vms).unwrap_or_default();
+        let box86 = pick(
+            &overrides.box86,
+            &["86Box", "86box"],
+            &[r"86Box\86Box.exe", r"Programs\86Box\86Box.exe"],
+        );
+        let qemu = pick(
+            &overrides.qemu,
+            &["qemu-system-x86_64", "qemu-system-i386"],
+            &[r"qemu\qemu-system-x86_64.exe", r"qemu\qemu-system-i386.exe"],
+        );
         let duckstation = pick(
             &overrides.duckstation,
             &["duckstation-qt", "duckstation", "duckstation-nogui", "duckstation-qt-x64-ReleaseLTCG"],
@@ -90,6 +122,11 @@ impl Tools {
             magpie,
             dosbox,
             dosbox_is_staging,
+            dosbox_x,
+            vboxmanage,
+            vbox_vms,
+            box86,
+            qemu,
             duckstation,
             pcsx2,
             ppsspp,
@@ -174,6 +211,30 @@ fn detect_dgvoodoo(override_path: &Option<PathBuf>) -> Option<PathBuf> {
     None
 }
 
+fn list_vbox_vms(vboxmanage: &Path) -> Vec<String> {
+    let mut cmd = std::process::Command::new(vboxmanage);
+    cmd.args(["list", "vms"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let Ok(out) = cmd.output() else { return Vec::new() };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut names = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.trim().strip_prefix('"')
+            && let Some((name, _)) = rest.split_once('"')
+            && !name.trim().is_empty()
+        {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort();
+    names
+}
+
 pub fn find_in_path(names: &[&str]) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     let exts: &[&str] = if cfg!(windows) { &["", ".exe", ".cmd", ".bat"] } else { &[""] };
@@ -248,9 +309,51 @@ fn detect_display_resolution() -> Option<(u32, u32)> {
     }
     #[cfg(windows)]
     {
+        #[repr(C)]
+        struct DevModeW {
+            dm_device_name: [u16; 32],
+            dm_spec_version: u16,
+            dm_driver_version: u16,
+            dm_size: u16,
+            dm_driver_extra: u16,
+            dm_fields: u32,
+            _union: [u8; 16],
+            dm_color: i16,
+            dm_duplex: i16,
+            dm_y_resolution: i16,
+            dm_tt_option: i16,
+            dm_collate: i16,
+            dm_form_name: [u16; 32],
+            dm_log_pixels: u16,
+            dm_bits_per_pel: u32,
+            dm_pels_width: u32,
+            dm_pels_height: u32,
+            dm_display_flags: u32,
+            dm_display_frequency: u32,
+            dm_icm_method: u32,
+            dm_icm_intent: u32,
+            dm_media_type: u32,
+            dm_dither_type: u32,
+            dm_reserved1: u32,
+            dm_reserved2: u32,
+            dm_panning_width: u32,
+            dm_panning_height: u32,
+        }
         #[link(name = "user32")]
         unsafe extern "system" {
+            fn EnumDisplaySettingsW(
+                device_name: *const u16,
+                mode_num: u32,
+                dev_mode: *mut DevModeW,
+            ) -> i32;
             fn GetSystemMetrics(n_index: i32) -> i32;
+        }
+        const ENUM_CURRENT_SETTINGS: u32 = u32::MAX;
+        let mut dm: DevModeW = unsafe { std::mem::zeroed() };
+        dm.dm_size = std::mem::size_of::<DevModeW>() as u16;
+        let ok = unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut dm) };
+        if ok != 0 && dm.dm_pels_width >= 640 && dm.dm_pels_height >= 480 {
+            return Some((dm.dm_pels_width, dm.dm_pels_height));
         }
         let w = unsafe { GetSystemMetrics(0) };
         let h = unsafe { GetSystemMetrics(1) };
@@ -272,6 +375,10 @@ pub fn install_hint(tool: &str) -> &'static str {
         match tool {
             "dgVoodoo 2" => "Download from dege.freeweb.hu/dgVoodoo2 (extract to C:\\dgVoodoo2)",
             "Magpie" => "winget install Blinue.Magpie",
+            "VirtualBox" => "winget install Oracle.VirtualBox",
+            "DOSBox-X" => "winget install joncampbell123.DOSBox-X",
+            "86Box" => "winget install 86Box.86Box",
+            "QEMU" => "winget install SoftwareFreedomConservancy.QEMU",
             "DOSBox" => "winget install DOSBox-Staging.DOSBox-Staging",
             "DuckStation" => "Download from duckstation.org",
             "PCSX2" => "Download from pcsx2.net",
@@ -288,6 +395,10 @@ pub fn install_hint(tool: &str) -> &'static str {
             "vkBasalt" => "sudo apt install vkbasalt",
             "GameMode" => "sudo apt install gamemode",
             "DOSBox" => "sudo apt install dosbox-staging  (or dosbox)",
+            "VirtualBox" => "sudo apt install virtualbox",
+            "DOSBox-X" => "flatpak install flathub com.dosbox_x.DOSBox-X",
+            "86Box" => "flatpak install flathub net._86box._86Box",
+            "QEMU" => "sudo apt install qemu-system-x86",
             "DuckStation" => "flatpak install flathub org.duckstation.DuckStation",
             "PCSX2" => "flatpak install flathub net.pcsx2.PCSX2",
             "PPSSPP" => "flatpak install flathub org.ppsspp.PPSSPP",

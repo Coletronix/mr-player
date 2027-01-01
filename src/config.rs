@@ -66,6 +66,37 @@ pub fn read_mr_ripper_games_dir() -> Option<PathBuf> {
     Some(PathBuf::from(dir))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LibraryView {
+    #[default]
+    Grid,
+    List,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LibrarySort {
+    #[default]
+    Recent,
+    Title,
+    Playtime,
+    Size,
+    Platform,
+}
+
+impl LibrarySort {
+    pub const ALL: [Self; 5] = [Self::Recent, Self::Title, Self::Playtime, Self::Size, Self::Platform];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Recent => "Recently played",
+            Self::Title => "Title (A–Z)",
+            Self::Playtime => "Most played",
+            Self::Size => "Largest first",
+            Self::Platform => "Platform",
+        }
+    }
+}
+
 /// Looks, kept apart from game settings, matching Mr. Ripper's `window.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -75,6 +106,9 @@ pub struct Looks {
     pub zoom: f32,
     /// When true, initially loads theme/accent/zoom from Mr. Ripper's `window.json`.
     pub follow_mr_ripper: bool,
+    pub rail_collapsed: bool,
+    pub library_view: LibraryView,
+    pub library_sort: LibrarySort,
 }
 
 impl Default for Looks {
@@ -84,6 +118,9 @@ impl Default for Looks {
             accent: None,
             zoom: 1.0,
             follow_mr_ripper: true,
+            rail_collapsed: false,
+            library_view: LibraryView::Grid,
+            library_sort: LibrarySort::Recent,
         }
     }
 }
@@ -122,6 +159,7 @@ impl Looks {
             accent: r.accent,
             zoom: r.zoom.unwrap_or(1.0).clamp(0.75, 1.5),
             follow_mr_ripper: true,
+            ..Self::default()
         })
     }
 
@@ -538,10 +576,71 @@ impl QuickPreset {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RuntimeMode {
+    #[default]
+    VirtualDrive,
+    VirtualBox,
+    DosBoxX,
+    Box86,
+    Qemu,
+}
+
+impl RuntimeMode {
+    pub const ALL: [Self; 5] = [
+        Self::VirtualDrive,
+        Self::VirtualBox,
+        Self::DosBoxX,
+        Self::Box86,
+        Self::Qemu,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::VirtualDrive => "Virtual CD Drive (Native)",
+            Self::VirtualBox => "VirtualBox VM",
+            Self::DosBoxX => "DOSBox-X (Win9x / DOS)",
+            Self::Box86 => "86Box Retro PC",
+            Self::Qemu => "QEMU VM",
+        }
+    }
+
+    pub fn short(self) -> &'static str {
+        match self {
+            Self::VirtualDrive => "Virtual CD",
+            Self::VirtualBox => "VirtualBox",
+            Self::DosBoxX => "DOSBox-X",
+            Self::Box86 => "86Box",
+            Self::Qemu => "QEMU",
+        }
+    }
+
+    pub fn note(self) -> &'static str {
+        match self {
+            Self::VirtualDrive => "Mounts the raw ISO virtually and runs directly on this PC (with dgVoodoo 2 / Magpie / Wine / emulators)",
+            Self::VirtualBox => "Attaches the raw ISO to a VirtualBox VM optical drive and boots the VM (great for Win98/XP & SafeDisc)",
+            Self::DosBoxX => "Mounts the raw ISO inside DOSBox-X — supports classic DOS and Windows 95/98 HDD images",
+            Self::Box86 => "Launches an 86Box retro PC configuration with the raw ISO attached",
+            Self::Qemu => "Boots a retro Windows/DOS disk image in QEMU with the raw ISO attached as CD-ROM",
+        }
+    }
+
+    pub fn is_vm(self) -> bool {
+        !matches!(self, Self::VirtualDrive)
+    }
+}
+
 /// Complete emulator & display configuration (used both as global defaults and per-game overrides).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LaunchProfile {
+    // Virtual execution runtime
+    pub runtime_mode: RuntimeMode,
+    /// VirtualBox VM name (when `runtime_mode == RuntimeMode::VirtualBox`).
+    pub vm_name: String,
+    /// Optional disk image / machine config path (for DOSBox-X Win9x HDD, 86Box config, or QEMU disk).
+    pub vm_image: Option<PathBuf>,
+
     // Display & upscaling
     pub use_gamescope: bool,
     pub upscaler: Upscaler,
@@ -587,6 +686,9 @@ pub struct LaunchProfile {
 impl Default for LaunchProfile {
     fn default() -> Self {
         Self {
+            runtime_mode: RuntimeMode::VirtualDrive,
+            vm_name: String::new(),
+            vm_image: None,
             use_gamescope: true,
             upscaler: Upscaler::Fsr,
             sharpness: 5,
@@ -705,6 +807,10 @@ pub struct ToolPaths {
     pub dgvoodoo: Option<PathBuf>,
     pub magpie: Option<PathBuf>,
     pub dosbox: Option<PathBuf>,
+    pub dosbox_x: Option<PathBuf>,
+    pub vboxmanage: Option<PathBuf>,
+    pub box86: Option<PathBuf>,
+    pub qemu: Option<PathBuf>,
     pub duckstation: Option<PathBuf>,
     pub pcsx2: Option<PathBuf>,
     pub ppsspp: Option<PathBuf>,
@@ -723,6 +829,7 @@ pub struct GameMeta {
     pub use_custom_profile: bool,
     pub profile: LaunchProfile,
     pub notes: String,
+    pub platform_override: Option<crate::library::GamePlatform>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -732,6 +839,8 @@ pub struct LauncherSettings {
     pub use_mr_ripper_dir: bool,
     /// Additional game library folders to scan.
     pub extra_dirs: Vec<PathBuf>,
+    /// Standalone raw disc images (`.iso`, `.chd`, `.cue`, `.rvz`, etc.) added directly.
+    pub iso_files: Vec<PathBuf>,
     /// Global default launch profile.
     pub defaults: LaunchProfile,
     /// Optional binary overrides.
@@ -745,6 +854,7 @@ impl Default for LauncherSettings {
         Self {
             use_mr_ripper_dir: true,
             extra_dirs: Vec::new(),
+            iso_files: Vec::new(),
             defaults: LaunchProfile::default(),
             tool_paths: ToolPaths::default(),
             games: BTreeMap::new(),

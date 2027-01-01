@@ -2,9 +2,11 @@
 //! Mr. Player — companion game launcher for games ripped with Mr. Ripper.
 
 mod app;
+mod artwork;
 mod config;
 mod demo;
 mod icons;
+mod iso;
 mod kit;
 mod launcher;
 mod library;
@@ -14,6 +16,8 @@ mod screenshots;
 mod shell;
 mod theme;
 mod tools;
+#[cfg(windows)]
+mod virtual_runner;
 #[cfg(not(windows))]
 mod wine;
 // Built separately by build.rs; part of this program only for its tests.
@@ -34,6 +38,8 @@ pub struct Args {
     pub view: Option<String>,
     pub tab: Option<String>,
     pub game: Option<String>,
+    pub configure: bool,
+    pub palette: bool,
     pub size: Option<[f32; 2]>,
 }
 
@@ -49,6 +55,8 @@ fn parse_args() -> Result<Args, String> {
         };
         match text.as_str() {
             "--demo" => parsed.demo = true,
+            "--configure" => parsed.configure = true,
+            "--palette" => parsed.palette = true,
             "--shot" => parsed.shot = Some(value()?.into()),
             "--shot-after" => parsed.shot_after = value()?.parse().map_err(|_| "--shot-after takes seconds")?,
             "--theme" => parsed.theme = Some(value()?),
@@ -70,7 +78,9 @@ fn parse_args() -> Result<Args, String> {
                 ]);
             }
             "--help" | "-h" => {
-                println!("mr-player [--demo] [--theme ID] [--view library|game|settings] [--game NAME]");
+                println!(
+                    "mr-player [--demo] [--theme ID] [--view home|library|game|settings] [--game NAME] [--configure]"
+                );
                 std::process::exit(0);
             }
             "--version" => {
@@ -96,7 +106,7 @@ fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Mr. Player")
         .with_app_id("mr-player")
-        .with_inner_size(args.size.unwrap_or([1240.0, 820.0]))
+        .with_inner_size(args.size.unwrap_or([1280.0, 820.0]))
         .with_min_inner_size([860.0, 560.0]);
     if let Some(icon) = icon {
         viewport = viewport.with_icon(egui::IconData {

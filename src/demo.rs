@@ -29,6 +29,8 @@ pub fn fill(settings: &mut LauncherSettings) -> Vec<GameEntry> {
             installed_args: String::new(),
             copy_protected: false,
             bad_sectors: None,
+            standalone_iso: false,
+            safedisc_on_disc: false,
             demo: true,
         },
         GameEntry {
@@ -55,6 +57,8 @@ pub fn fill(settings: &mut LauncherSettings) -> Vec<GameEntry> {
             installed_args: String::new(),
             copy_protected: false,
             bad_sectors: None,
+            standalone_iso: false,
+            safedisc_on_disc: false,
             demo: true,
         },
         GameEntry {
@@ -81,6 +85,8 @@ pub fn fill(settings: &mut LauncherSettings) -> Vec<GameEntry> {
             installed_args: String::new(),
             copy_protected: false,
             bad_sectors: None,
+            standalone_iso: false,
+            safedisc_on_disc: false,
             demo: true,
         },
         GameEntry {
@@ -107,6 +113,8 @@ pub fn fill(settings: &mut LauncherSettings) -> Vec<GameEntry> {
             installed_args: String::new(),
             copy_protected: false,
             bad_sectors: None,
+            standalone_iso: false,
+            safedisc_on_disc: false,
             demo: true,
         },
     ];
@@ -117,6 +125,7 @@ pub fn fill(settings: &mut LauncherSettings) -> Vec<GameEntry> {
         last_played_unix: Some(1_766_850_000),
         launch_count: 7,
         use_custom_profile: true,
+        notes: "Tip: Use 4:3 or dgVoodoo 2 at 1080p for crisp HUD scaling. Completed Adventurers' Island — heading to Castle Island next.".into(),
         ..Default::default()
     };
     lego.profile.apply_preset(QuickPreset::Balanced);
