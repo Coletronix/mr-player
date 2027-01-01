@@ -397,10 +397,12 @@ fn run_and_track(
     let exe_dir = exe.parent().unwrap_or_else(|| Path::new("."));
 
     // Apply or clean up dgVoodoo 2 wrapper DLLs when launching the game.
-    if is_game_play {
-        sync_dgvoodoo_for_exe(exe_dir, spec, logs);
+    let dgvoodoo_active = if is_game_play {
         sync_compat_registry(exe, spec.compat_layer.as_deref(), logs);
-    }
+        sync_dgvoodoo_for_exe(exe_dir, spec, logs)
+    } else {
+        false
+    };
 
     push_log(logs, LogKind::Info, format!("Launching {}", exe.display()));
     ctx.request_repaint();
@@ -438,8 +440,9 @@ fn run_and_track(
         *g = Some(child);
     }
 
-    // Arm Magpie fullscreen fallback if requested for gameplay.
+    // Arm Magpie fullscreen fallback if requested for gameplay (skip when dgVoodoo 2 already handles fullscreen scaling).
     if is_game_play
+        && !dgvoodoo_active
         && let Some(magpie_exe) = &spec.magpie_exe
         && let Some(leaf) = exe.file_name().map(|n| n.to_string_lossy().into_owned())
     {
@@ -635,12 +638,13 @@ fn wait_while_dir_active(dir: &Path, cancelled: &Arc<AtomicBool>) {
 }
 
 /// Applies or cleanly removes Mr. Player's dgVoodoo 2 DLLs so toggling dgVoodoo OFF actually clears stale DLLs!
-fn sync_dgvoodoo_for_exe(exe_dir: &Path, spec: &VirtualIsoSpec, logs: &Arc<Mutex<Vec<LogLine>>>) {
+/// Returns `true` if dgVoodoo 2 is active in `exe_dir` for this launch.
+fn sync_dgvoodoo_for_exe(exe_dir: &Path, spec: &VirtualIsoSpec, logs: &Arc<Mutex<Vec<LogLine>>>) -> bool {
     let has_modern_native_renderer = ["OpenGLDrv.dll", "D3D11Drv.dll", "VulkanDrv.dll", "XOpenGLDrv.dll"]
         .iter()
         .any(|f| exe_dir.join(f).is_file());
     if has_modern_native_renderer {
-        return;
+        return false;
     }
 
     let backup_dir = player_windows_state_dir(&spec.slug).join("dgvoodoo-disabled");
@@ -682,7 +686,9 @@ fn sync_dgvoodoo_for_exe(exe_dir: &Path, spec: &VirtualIsoSpec, logs: &Arc<Mutex
             } else {
                 push_log(logs, LogKind::Info, "dgVoodoo 2 wrapper active for this session.".into());
             }
+            return true;
         }
+        false
     } else {
         // Only remove DLLs if dgVoodoo.conf was written by Mr. Player!
         let conf_path = exe_dir.join("dgVoodoo.conf");
@@ -709,6 +715,7 @@ fn sync_dgvoodoo_for_exe(exe_dir: &Path, spec: &VirtualIsoSpec, logs: &Arc<Mutex
                 );
             }
         }
+        false
     }
 }
 

@@ -1738,6 +1738,10 @@ pub(crate) fn watch_and_trigger_magpie(
         }
         let win_w = (rect.right - rect.left).max(0) as u32;
         let win_h = (rect.bottom - rect.top).max(0) as u32;
+        // Skip small startup dialogs, config popups, and error boxes (e.g. 276×244) — keep waiting for the real game window.
+        if win_w < 480 || win_h < 360 {
+            continue;
+        }
         // Already fills >=95% of the active display mode — nothing for Magpie to do.
         if win_w * 100 >= dm.dm_pels_width * 95 && win_h * 100 >= dm.dm_pels_height * 95 {
             return;
