@@ -408,7 +408,9 @@ pub fn poster_card(app: &mut App, ui: &mut Ui, idx: usize, width: f32, scope: &s
         paint_glass_badge(ui.painter(), art_rect.min + vec2(9.0, 34.0), "LIVE", Some(tokens.good));
     } else if profile.runtime_mode.is_vm() {
         paint_glass_badge(ui.painter(), art_rect.min + vec2(9.0, 34.0), profile.runtime_mode.short(), Some(tokens.accent));
-    } else if copy_protected || (cfg!(windows) && app.games[idx].safedisc_on_disc) {
+    } else if copy_protected
+        || (cfg!(windows) && app.games[idx].safedisc_on_disc && app.games[idx].bad_sectors.is_none())
+    {
         paint_glass_badge(ui.painter(), art_rect.min + vec2(9.0, 34.0), "SAFEDISC", Some(tokens.warning));
     } else if needs_install {
         paint_glass_badge(ui.painter(), art_rect.min + vec2(9.0, 34.0), "SETUP", Some(tokens.warning));

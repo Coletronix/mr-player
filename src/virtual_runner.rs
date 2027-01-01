@@ -37,6 +37,7 @@ pub struct VirtualIsoSpec {
     pub extra_args: Vec<String>,
     pub extra_env: BTreeMap<String, String>,
     pub safedisc_on_disc: bool,
+    pub bad_sectors: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -168,11 +169,19 @@ pub fn execute_session(
     }
 
     if spec.safedisc_on_disc && spec.custom_exe.is_none() {
-        push_log(
-            logs,
-            LogKind::Warn,
-            "SafeDisc copy-protection files detected on this disc (secdrv.sys). Windows 11 blocks secdrv.sys natively — if the game exits immediately, switch Runtime to VirtualBox / DOSBox-X / 86Box in Configure.".into(),
-        );
+        if spec.bad_sectors.is_some() {
+            push_log(
+                logs,
+                LogKind::Info,
+                "SafeDisc disc detected with bad-sectors.txt — built-in user-mode SafeDisc + virtual CD shim will run automatically.".into(),
+            );
+        } else {
+            push_log(
+                logs,
+                LogKind::Info,
+                "SafeDisc disc detected — built-in user-mode SafeDisc shim active (no admin needed).".into(),
+            );
+        }
     }
 
     // 1. Mount raw ISO virtually (with RAII guard ensuring clean dismount on exit/Stop).
@@ -404,13 +413,53 @@ fn run_and_track(
         false
     };
 
-    push_log(logs, LogKind::Info, format!("Launching {}", exe.display()));
+    let use_safedisc_shim = is_game_play
+        && (spec.safedisc_on_disc || is_safedisc_exe(exe))
+        && spec.iso_path.is_some();
+
+    let mut cmd = if use_safedisc_shim {
+        match ensure_safedisc_shim_files() {
+            Ok((runner_exe, shim_dll)) => {
+                push_log(
+                    logs,
+                    LogKind::Info,
+                    format!(
+                        "Launching {} via built-in SafeDisc + Virtual CD shim (no admin required)",
+                        exe.display()
+                    ),
+                );
+                let mut c = Command::new(&runner_exe);
+                c.arg(&shim_dll).arg(exe).args(extra_args);
+                if let Some(iso) = &spec.iso_path {
+                    c.env("MRPLAYER_CD_IMAGE", iso);
+                }
+                if let Some(bad) = &spec.bad_sectors {
+                    c.env("MRPLAYER_CD_BAD_SECTORS", bad);
+                }
+                if let Some(root) = disc_root {
+                    let s = root.to_string_lossy();
+                    if let Some(ch) = s.chars().next() {
+                        c.env("MRPLAYER_CD_DRIVE", format!("{ch}:"));
+                    }
+                }
+                c
+            }
+            Err(e) => {
+                push_log(logs, LogKind::Warn, format!("SafeDisc shim unavailable ({e}); launching directly."));
+                let mut c = Command::new(exe);
+                c.args(extra_args);
+                c
+            }
+        }
+    } else {
+        push_log(logs, LogKind::Info, format!("Launching {}", exe.display()));
+        let mut c = Command::new(exe);
+        c.args(extra_args);
+        c
+    };
     ctx.request_repaint();
 
-    let mut cmd = Command::new(exe);
-    cmd.args(extra_args)
-        .current_dir(exe_dir)
-        .stdin(Stdio::null());
+    cmd.current_dir(exe_dir).stdin(Stdio::null());
     for (k, v) in &spec.extra_env {
         cmd.env(k, v);
     }
@@ -717,6 +766,35 @@ fn sync_dgvoodoo_for_exe(exe_dir: &Path, spec: &VirtualIsoSpec, logs: &Arc<Mutex
         }
         false
     }
+}
+
+fn ensure_safedisc_shim_files() -> Result<(PathBuf, PathBuf), String> {
+    const SHIM_DLL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mrplayer_cd32.dll"));
+    const RUNNER_EXE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mrplayer_cd32_run.exe"));
+    let dir = crate::config::data_dir().join("runtime").join("safedisc");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create safedisc dir: {e}"))?;
+    let dll_path = dir.join("mrplayer_cd32.dll");
+    let run_path = dir.join("mrplayer_cd32_run.exe");
+    write_embedded_if_changed(&dll_path, SHIM_DLL)?;
+    write_embedded_if_changed(&run_path, RUNNER_EXE)?;
+    Ok((run_path, dll_path))
+}
+
+fn write_embedded_if_changed(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if std::fs::read(path).is_ok_and(|existing| existing == bytes) {
+        return Ok(());
+    }
+    let tmp = path.with_extension("new");
+    std::fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", path.display()))?;
+    move_file_replace(&tmp, path).map_err(|e| format!("install {}: {e}", path.display()))
+}
+
+fn is_safedisc_exe(path: &Path) -> bool {
+    const SIG: &[u8] = b"BoG_ *90.0&!!  Yy>";
+    if path.metadata().map_or(true, |m| m.len() > 64 * 1024 * 1024) {
+        return false;
+    }
+    std::fs::read(path).is_ok_and(|d| d.windows(SIG.len()).any(|w| w == SIG))
 }
 
 fn move_file_replace(src: &Path, dst: &Path) -> std::io::Result<()> {

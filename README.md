@@ -9,7 +9,7 @@ A modern showcase game launcher for raw `.iso` disc images and **Mr. Ripper** ga
   - Pure-Rust ISO9660 & console disc inspector reads the volume label, platform, `autorun.inf`, installer/executable candidates, SafeDisc copy-protection markers, and embedded `.ico` disc icon directly out of the raw `.iso`.
   - Still automatically integrates with **Mr. Ripper** (`settings.json` library path and optional `window.json` theme/accent/zoom sync).
 - **Built-In Virtual CD-ROM & Optional VM Runtimes:**
-  - **Windows 11 Virtual CD Runner:** Mounts raw `.iso` files natively inside Mr. Player, tracks the full process tree (including InstallShield installers and autorun launcher stubs) so the virtual CD never unmounts prematurely, auto-discovers newly installed executables, cleanly applies/removes **dgVoodoo 2** DLLs and stale Windows compatibility shims, and arms **Magpie** fullscreen fallback when installed.
+  - **Windows 11 Virtual CD Runner & Built-in SafeDisc Shim:** Mounts raw `.iso` files natively inside Mr. Player, tracks the full process tree (including InstallShield installers and autorun launcher stubs) so the virtual CD never unmounts prematurely, auto-discovers newly installed executables, runs classic **SafeDisc** discs in user mode without admin privileges or `secdrv.sys` when paired with `bad-sectors.txt`, cleanly applies/removes **dgVoodoo 2** DLLs and stale Windows compatibility shims, and arms **Magpie** fullscreen fallback when installed.
   - **Optional Per-Game VM / Retro PC Runtimes:** Switch stubborn Win98/XP or SafeDisc (`secdrv.sys`) discs to **VirtualBox VM** (auto-detects your VMs and attaches/ejects the raw `.iso` automatically), **DOSBox-X** (DOS or Win95/98 HDD images), **86Box**, or **QEMU**.
   - **Linux:** **Gamescope** (AMD FSR 1.0, NVIDIA NIS, Integer, Nearest, Linear + sharpness), **vkBasalt** shaders, **MangoHud** overlay, Feral GameMode, Wine prefix management, and SafeDisc virtual CD support.
   - **DOS & Consoles:** Auto-detects DOSBox-Staging/DOSBox-X/DOSBox, DuckStation, PCSX2, PPSSPP, Dolphin (with EFB upscaling, MSAA, AF, and widescreen hack), and RetroArch.
@@ -53,9 +53,9 @@ Optional Linux enhancements:
 sudo apt install wine winetricks gamescope mangohud vkbasalt gamemode dosbox-staging
 ```
 
-## SafeDisc games on Linux
+## SafeDisc games (Windows 11 & Linux)
 
 SafeDisc checks for errors pressed into the original disc, which an ISO cannot hold. If the game folder has a
-`bad-sectors.txt` listing them (`first last` sector per line), Mr. Player shows the ISO to Wine as a CD drive with those
-errors and the game's own check can pass. The first launch downloads
-[SafeDiscShim](https://github.com/RibShark/SafeDiscShim) (GPL-3.0) in place of SafeDisc's Windows driver; this needs `curl`.
+`bad-sectors.txt` listing them (`first last` sector per line):
+- **On Windows 11:** Mr. Player uses its built-in user-mode SafeDisc + virtual CD bad-sector shim (`mrplayer_cd32.dll`) to satisfy the disc check directly against your ISO with no administrator privileges or `secdrv.sys` kernel driver required.
+- **On Linux:** Mr. Player preloads `libmrplayer_cd.so` so Wine sees the ISO as a CD drive with those bad sectors and downloads [SafeDiscShim](https://github.com/RibShark/SafeDiscShim) (GPL-3.0) on first launch (needs `curl`).

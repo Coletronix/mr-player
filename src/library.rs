@@ -88,7 +88,6 @@ pub struct GameEntry {
     /// The installed program has SafeDisc copy protection, which cannot pass its check here.
     pub copy_protected: bool,
     /// Which sectors of a SafeDisc game's disc are unreadable. With this list its check can pass.
-    #[cfg_attr(windows, allow(dead_code))]
     pub bad_sectors: Option<PathBuf>,
     /// True when this entry comes directly from a raw `.iso` / disc image file (no bundle folder needed).
     pub standalone_iso: bool,
@@ -305,8 +304,18 @@ pub fn load_iso_file(iso_path: &Path) -> Option<GameEntry> {
     let (installed_args, copy_protected) = (String::new(), false);
 
     let sibling_bad = parent.join(format!("{slug}-bad-sectors.txt"));
-    let bad_sectors = Some(sibling_bad)
-        .filter(|list| cfg!(target_os = "linux") && copy_protected && list.is_file());
+    let folder_bad = parent.join("bad-sectors.txt");
+    let bad_sectors = if cfg!(windows) || (cfg!(target_os = "linux") && copy_protected) {
+        if sibling_bad.is_file() {
+            Some(sibling_bad)
+        } else if folder_bad.is_file() {
+            Some(folder_bad)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let copy_protected = copy_protected && bad_sectors.is_none();
 
     Some(GameEntry {
@@ -425,8 +434,11 @@ pub fn load_game_dir(dir: &Path) -> Option<GameEntry> {
     };
     #[cfg(windows)]
     let (installed_args, copy_protected) = (String::new(), false);
-    let bad_sectors = Some(dir.join("bad-sectors.txt"))
-        .filter(|list| cfg!(target_os = "linux") && copy_protected && iso_path.is_some() && list.is_file());
+    let bad_sectors = Some(dir.join("bad-sectors.txt")).filter(|list| {
+        (cfg!(windows) || (cfg!(target_os = "linux") && copy_protected))
+            && iso_path.is_some()
+            && list.is_file()
+    });
     let copy_protected = copy_protected && bad_sectors.is_none();
     let safedisc_on_disc = iso_info.as_ref().is_some_and(|i| i.has_safedisc)
         || dir.join("bad-sectors.txt").is_file()

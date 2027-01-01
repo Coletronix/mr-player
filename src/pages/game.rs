@@ -66,6 +66,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         ui.add_space(12.0);
                     } else if cfg!(windows)
                         && app.games[idx].safedisc_on_disc
+                        && app.games[idx].bad_sectors.is_none()
                         && no_custom_exe
                         && !eff_profile.runtime_mode.is_vm()
                     {
@@ -85,7 +86,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                         );
                                         dim(
                                             ui,
-                                            "Windows 11 blocks secdrv.sys natively. Switch this game to a VirtualBox, DOSBox-X, 86Box, or QEMU retro VM to run the raw ISO virtually.",
+                                            "Place bad-sectors.txt beside this ISO for Mr. Player's built-in Windows SafeDisc shim (no admin needed), or switch to a VirtualBox, DOSBox-X, 86Box, or QEMU retro VM.",
                                         );
                                     });
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -395,13 +396,20 @@ fn hero_header(app: &mut App, ui: &mut Ui, idx: usize) {
     // Live Runtime & Upscaler Status Chips
     col.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-        for (label, tint) in runtime_badges(app, platform, &profile) {
+        for (label, tint) in runtime_badges(app, &app.games[idx], platform, &profile) {
             chip(ui, &label, tint);
         }
     });
 }
 
-fn runtime_badges(app: &App, platform: GamePlatform, profile: &LaunchProfile) -> Vec<(String, Color32)> {
+fn runtime_badges(
+    app: &App,
+    game: &crate::library::GameEntry,
+    platform: GamePlatform,
+    profile: &LaunchProfile,
+) -> Vec<(String, Color32)> {
+    #[cfg(not(windows))]
+    let _ = game;
     let tokens = t();
     let mut badges = Vec::new();
 
@@ -421,6 +429,17 @@ fn runtime_badges(app: &App, platform: GamePlatform, profile: &LaunchProfile) ->
             #[cfg(windows)]
             {
                 badges.push(("Virtual CD · Windows".into(), platform_color(GamePlatform::WindowsPc)));
+                if game.safedisc_on_disc {
+                    badges.push((
+                        if game.bad_sectors.is_some() {
+                            "SafeDisc Shim Ready"
+                        } else {
+                            "SafeDisc Shim"
+                        }
+                        .into(),
+                        tokens.good,
+                    ));
+                }
                 if profile.use_dgvoodoo {
                     if app.tools.dgvoodoo.is_some() {
                         badges.push(("dgVoodoo 2 Ready".into(), tokens.good));

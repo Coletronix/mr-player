@@ -475,6 +475,7 @@ fn build_windows_plan(
                 extra_args: split_args(&profile.extra_args),
                 extra_env: env.clone(),
                 safedisc_on_disc: game.safedisc_on_disc,
+                bad_sectors: game.bad_sectors.clone(),
             };
             return Ok(LaunchPlan {
                 program: display_prog,
@@ -1717,7 +1718,10 @@ pub(crate) fn watch_and_trigger_magpie(
             .file_name()
             .map(|n| n.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
-        if leaf != target_lower {
+        let target_icd = target_lower
+            .strip_suffix(".exe")
+            .map(|stem| format!("{stem}.icd"));
+        if leaf != target_lower && target_icd.as_deref() != Some(leaf.as_str()) {
             continue;
         }
 
