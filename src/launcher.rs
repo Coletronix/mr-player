@@ -279,10 +279,10 @@ fn build_windows_plan(
         if profile.wine_dri3_disable {
             env.insert("LIBGL_DRI3_DISABLE".into(), "1".into());
         }
-        if profile.vsync {
-            env.insert("__GL_SYNC_TO_VBLANK".into(), "1".into());
-            env.insert("vblank_mode".into(), "1".into());
-        } else {
+        // Games ask for vertical sync themselves. Forcing it on also slows down what they want done
+        // at once: LEGO Creator Knights' Kingdom shows its 3D view in hundreds of small pieces, each
+        // of which would wait for the next refresh.
+        if !profile.vsync {
             env.insert("__GL_SYNC_TO_VBLANK".into(), "0".into());
             env.insert("vblank_mode".into(), "0".into());
         }
@@ -1547,6 +1547,8 @@ mod tests {
         assert_eq!(plan.program, PathBuf::from("/usr/bin/wine"));
         assert_eq!(plan.cwd, game.dir.join("prefix/drive_c/Program Files/Game"));
         assert_eq!(plan.args[2..], [r"C:\Program Files\Game\Game.exe", "-cd"]);
+        // Vertical sync is the game's choice unless it is switched off.
+        assert!(!plan.env.contains_key("__GL_SYNC_TO_VBLANK"));
         // Videos stay on unless the user turns them off.
         assert!(!plan.env["WINEDLLOVERRIDES"].contains("quartz"));
         let skip = LaunchProfile {
