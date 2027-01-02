@@ -309,6 +309,7 @@ fn tools_page(app: &mut App, ui: &mut Ui) {
                         copied: &mut Option<String>| {
         let ok = path.is_some();
         let hint = tools::install_hint(name);
+        let hint = hint.as_str();
         tool_line(ui, name, what, ok, path.map(|p| p.display().to_string()).as_deref(), hint, copied);
         if let Some(slot) = custom
             && !ok {
@@ -345,7 +346,7 @@ fn tools_page(app: &mut App, ui: &mut Ui) {
             "Vulkan post-processing shaders (CAS sharpening, FXAA, SMAA, retro filters)",
             found.vkbasalt,
             found.vkbasalt.then_some("Vulkan implicit layer installed"),
-            tools::install_hint("vkBasalt"),
+            &tools::install_hint("vkBasalt"),
             &mut copied_hint,
         );
         tool_row(ui, "GameMode", "Optimizes CPU governor while a game is running", found.gamemoderun.as_ref(), None, &mut copied_hint);
@@ -361,7 +362,7 @@ fn tools_page(app: &mut App, ui: &mut Ui) {
     if let Some((name, path)) = &found.screenshot_tool {
         tool_line(ui, &format!("Screenshots ({name})"), "Captures in-game screenshots to each game's gallery", true, Some(&path.display().to_string()), "", &mut copied_hint);
     } else {
-        tool_line(ui, "Screenshots", "Install grim, scrot, gnome-screenshot, spectacle, or imagemagick", false, None, "sudo apt install scrot", &mut copied_hint);
+        tool_line(ui, "Screenshots", "Install grim, scrot, gnome-screenshot, spectacle, or imagemagick", false, None, &tools::install_hint("Screenshots"), &mut copied_hint);
     }
 
     if let Some(cmd) = copied_hint {

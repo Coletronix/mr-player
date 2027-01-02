@@ -57,6 +57,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             kit::notice(ui, icons::WARNING, t().warning, crate::launcher::COPY_PROTECTED);
             ui.add_space(12.0);
         }
+        if app.games[idx].manifest.has_audio_tracks {
+            kit::notice(ui, icons::INFO, t().accent_ink, "This disc also has music tracks, which a disc image cannot hold. The game runs without that music.");
+            ui.add_space(12.0);
+        }
         segmented(ui, &mut app.game_tab, &TABS);
         ui.add_space(10.0);
 
@@ -85,6 +89,7 @@ fn header(app: &mut App, ui: &mut Ui, idx: usize) {
         .filter(|r| r.is_running() && r.slug == slug)
         .map(|r| r.elapsed_secs())
         .unwrap_or(0);
+    let doing = app.running.as_ref().map_or("", |r| r.doing());
     let meta = app.settings.meta(&slug);
     let tex = app.game_icon_texture(ui.ctx(), idx);
 
@@ -168,7 +173,7 @@ fn header(app: &mut App, ui: &mut Ui, idx: usize) {
             if running {
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
-                    chip(ui, &format!("Playing  ·  {}", format_clock(elapsed)), t().good);
+                    chip(ui, &format!("{doing}  ·  {}", format_clock(elapsed)), t().good);
                     if kit::button(ui, icons::CAMERA, "Screenshot").clicked() {
                         app.capture_screenshot(&slug);
                     }
@@ -248,7 +253,7 @@ fn display_tab(app: &mut App, ui: &mut Ui, idx: usize) {
                     ui,
                     icons::INFO,
                     t().warning,
-                    "Gamescope is not installed on this PC yet (sudo apt install gamescope). Without it, games launch directly using Wine virtual desktop / emulator scaling.",
+                    &format!("Gamescope is not installed on this PC yet ({}). Without it, games launch directly using Wine virtual desktop / emulator scaling.", crate::tools::install_hint("Gamescope")),
                 );
             }
             ui.add_space(6.0);
@@ -383,7 +388,7 @@ fn graphics_tab(app: &mut App, ui: &mut Ui, idx: usize) {
                 ui,
                 icons::INFO,
                 t().accent_ink,
-                "Install `vkbasalt` (sudo apt install vkbasalt) for Vulkan post-processing shaders & CAS sharpening in PC games.",
+                &format!("vkBasalt adds Vulkan post-processing shaders & CAS sharpening to PC games: {}", crate::tools::install_hint("vkBasalt")),
             );
         }
 
@@ -421,7 +426,7 @@ fn graphics_tab(app: &mut App, ui: &mut Ui, idx: usize) {
                     ui,
                     icons::INFO,
                     t().warning,
-                    "MangoHud is not installed yet. Install with `sudo apt install mangohud` to show FPS and frametime graphs.",
+                    &format!("MangoHud is not installed yet. It shows FPS and frametime graphs: {}", crate::tools::install_hint("MangoHud")),
                 );
             }
 

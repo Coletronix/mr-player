@@ -267,9 +267,9 @@ fn detect_display_resolution() -> Option<(u32, u32)> {
 }
 
 /// Human-friendly install hint for Linux distros / Windows 11.
-pub fn install_hint(tool: &str) -> &'static str {
+pub fn install_hint(tool: &str) -> String {
     if cfg!(windows) {
-        match tool {
+        return match tool {
             "dgVoodoo 2" => "Download from dege.freeweb.hu/dgVoodoo2 (extract to C:\\dgVoodoo2)",
             "Magpie" => "winget install Blinue.Magpie",
             "DOSBox" => "winget install DOSBox-Staging.DOSBox-Staging",
@@ -280,20 +280,47 @@ pub fn install_hint(tool: &str) -> &'static str {
             "RetroArch" => "winget install Libretro.RetroArch",
             _ => "Install from the tool's official website",
         }
-    } else {
-        match tool {
-            "Wine" => "sudo apt install wine",
-            "Gamescope" => "sudo apt install gamescope",
-            "MangoHud" => "sudo apt install mangohud",
-            "vkBasalt" => "sudo apt install vkbasalt",
-            "GameMode" => "sudo apt install gamemode",
-            "DOSBox" => "sudo apt install dosbox-staging  (or dosbox)",
-            "DuckStation" => "flatpak install flathub org.duckstation.DuckStation",
-            "PCSX2" => "flatpak install flathub net.pcsx2.PCSX2",
-            "PPSSPP" => "flatpak install flathub org.ppsspp.PPSSPP",
-            "Dolphin" => "flatpak install flathub org.DolphinEmu.dolphin-emu",
-            "RetroArch" => "sudo apt install retroarch",
-            _ => "",
-        }
+        .into();
+    }
+    let package = match tool {
+        "Wine" => "wine",
+        "Gamescope" => "gamescope",
+        "MangoHud" => "mangohud",
+        "vkBasalt" => "vkbasalt",
+        "GameMode" => "gamemode",
+        "DOSBox" => "dosbox-staging",
+        "RetroArch" => "retroarch",
+        "Screenshots" => "scrot",
+        "DuckStation" => return "flatpak install flathub org.duckstation.DuckStation".into(),
+        "PCSX2" => return "flatpak install flathub net.pcsx2.PCSX2".into(),
+        "PPSSPP" => return "flatpak install flathub org.ppsspp.PPSSPP".into(),
+        "Dolphin" => return "flatpak install flathub org.DolphinEmu.dolphin-emu".into(),
+        _ => return String::new(),
+    };
+    let manager = ["apt", "pacman", "dnf", "zypper"].into_iter().find(|name| find_in_path(&[name]).is_some());
+    install_command(manager, package)
+}
+
+/// The command that installs a package with this system's package manager.
+fn install_command(manager: Option<&str>, package: &str) -> String {
+    match manager {
+        // These two are only in the AUR.
+        Some("pacman") if matches!(package, "vkbasalt" | "dosbox-staging") => format!("Install {package} from the AUR"),
+        Some("pacman") => format!("sudo pacman -S {package}"),
+        Some(other) => format!("sudo {other} install {package}"),
+        None => format!("Install {package} with your system's package manager"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_commands_fit_the_system() {
+        assert_eq!(install_command(Some("apt"), "wine"), "sudo apt install wine");
+        assert_eq!(install_command(Some("pacman"), "wine"), "sudo pacman -S wine");
+        assert!(install_command(Some("pacman"), "vkbasalt").contains("AUR"));
+        assert!(!install_command(None, "wine").contains("sudo"));
     }
 }

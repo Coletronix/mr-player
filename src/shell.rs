@@ -208,7 +208,7 @@ fn game_row(app: &mut App, ui: &mut Ui, idx: usize, running_slug: Option<&str>, 
         icons::DISC
     };
     let note = if is_running {
-        "Playing now".to_owned()
+        format!("{} now", app.running.as_ref().map_or("Playing", |r| r.doing()))
     } else {
         game.manifest.platform.label().to_owned()
     };

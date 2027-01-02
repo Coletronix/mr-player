@@ -208,7 +208,7 @@ fn game_card(app: &mut App, ui: &mut Ui, idx: usize, width: f32) -> CardAction {
     ui.painter().galley(pos2(text_left, rect.top() + 36.0), sub_galley, tokens.dim);
 
     let play_str = if running {
-        "Playing now".to_owned()
+        format!("{} now", app.running.as_ref().map_or("Playing", |r| r.doing()))
     } else {
         playtime(meta.playtime_secs)
     };

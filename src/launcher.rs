@@ -69,6 +69,15 @@ impl RunningSession {
         self.cancelled.load(Ordering::Relaxed)
     }
 
+    /// What is going on, for next to the game's name.
+    pub fn doing(&self) -> &'static str {
+        match self.mode {
+            LaunchMode::Play => "Playing",
+            LaunchMode::Install | LaunchMode::ResetPrefix | LaunchMode::MoreDisc(_) => "Installing",
+            LaunchMode::AutorunMenu | LaunchMode::Winecfg => "Open",
+        }
+    }
+
     pub fn is_running(&self) -> bool {
         !self.finished.load(Ordering::Relaxed)
     }
@@ -284,7 +293,7 @@ fn build_windows_plan(
         let wine = tools
             .wine
             .clone()
-            .ok_or_else(|| "Wine was not found. Install it with: sudo apt install wine".to_owned())?;
+            .ok_or_else(|| format!("Windows games need Wine, which is not on this PC. To install it: {}", crate::tools::install_hint("Wine")))?;
 
         // Base Wine environment enhancements
         env.insert("WINE".into(), wine.display().to_string());
@@ -512,7 +521,7 @@ fn build_dos_plan(game: &GameEntry, profile: &LaunchProfile, tools: &Tools) -> R
     let dosbox = tools
         .dosbox
         .clone()
-        .ok_or_else(|| "DOSBox was not found. Install dosbox-staging or dosbox (Settings → Tools).".to_owned())?;
+        .ok_or_else(|| format!("DOS games need DOSBox, which is not on this PC. To install it: {}", crate::tools::install_hint("DOSBox")))?;
 
     let mut env = BTreeMap::new();
     let mut notes = Vec::new();

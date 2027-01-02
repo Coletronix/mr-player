@@ -315,8 +315,9 @@ impl App {
 
     pub fn launch_selected(&mut self, mode: LaunchMode, ctx: egui::Context) {
         let Some(idx) = self.selected.filter(|&i| i < self.games.len()) else { return };
-        if self.running.as_ref().is_some_and(|r| r.is_running()) {
-            self.toast(ToastLevel::Warning, "A game is already running");
+        if let Some(run) = self.running.as_ref().filter(|r| r.is_running()) {
+            let text = format!("{} is still running. Close it first, or press Stop game on its page.", run.title);
+            self.toast(ToastLevel::Warning, text);
             return;
         }
         let game = self.games[idx].clone();
