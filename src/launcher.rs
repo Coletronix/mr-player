@@ -1043,12 +1043,7 @@ fn apply_wine_reg_tweaks(tweaks: &WineTweaks, logs: &Arc<Mutex<Vec<LogLine>>>) {
 
     // Batch all Wine registry updates into one fast `wine regedit /s` call.
     let mut reg = String::from("Windows Registry Editor Version 5.00\r\n\r\n");
-    reg.push_str("[HKEY_LOCAL_MACHINE\\Software\\Wine\\Drives]\r\n\"d:\"=\"cdrom\"\r\n");
-    if tweaks.initial_version == "win98" {
-        crate::wine::add_floppy_drive(&tweaks.prefix);
-        reg.push_str("\"a:\"=\"floppy\"\r\n");
-    }
-    reg.push_str("\r\n");
+    reg.push_str("[HKEY_LOCAL_MACHINE\\Software\\Wine\\Drives]\r\n\"d:\"=\"cdrom\"\r\n\r\n");
     if let Some(compat) = &tweaks.compat_version {
         reg.push_str(&format!("[HKEY_CURRENT_USER\\Software\\Wine]\r\n\"Version\"=\"{compat}\"\r\n\r\n"));
         push_log(logs, LogKind::Info, format!("Applied Wine Windows version: {compat}"));

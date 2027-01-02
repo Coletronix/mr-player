@@ -303,60 +303,6 @@ pub fn kill_all(wine: &Path, prefix: &Path) {
     let _ = Command::new(wineserver(wine)).arg("-k").env("WINEPREFIX", prefix).stderr(Stdio::null()).status();
 }
 
-/// Waits until an installer and everything it started are done. Old installers end by opening a
-/// window with the shortcuts they made; that window alone is not worth waiting for.
-pub fn wait_installed(wine: &Path, prefix: &Path) {
-    while !wait_idle(wine, prefix, Some(Duration::from_secs(2))) {
-        if only_folder_windows(&running_programs(prefix)) {
-            kill_all(wine, prefix);
-            return;
-        }
-    }
-}
-
-/// Command lines of the Windows programs running in this prefix.
-fn running_programs(prefix: &Path) -> Vec<String> {
-    use std::os::unix::ffi::OsStrExt;
-    let setting = [b"WINEPREFIX=", prefix.as_os_str().as_bytes()].concat();
-    std::fs::read_dir("/proc")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|process| {
-            std::fs::read(process.path().join("environ")).is_ok_and(|env| env.split(|b| *b == 0).any(|var| var == setting))
-        })
-        .filter_map(|process| std::fs::read(process.path().join("cmdline")).ok())
-        .map(|line| String::from_utf8_lossy(&line).replace('\0', " ").trim().to_owned())
-        .filter(|line| line.to_ascii_lowercase().contains(".exe"))
-        .collect()
-}
-
-/// Whether Wine's file manager is open and nothing else is, apart from Wine's own services.
-fn only_folder_windows(programs: &[String]) -> bool {
-    const SERVICES: &[&str] = &["services", "winedevice", "plugplay", "svchost", "rpcss", "conhost"];
-    let mut folder_open = false;
-    for line in programs {
-        let line = line.to_ascii_lowercase();
-        let Some((path, args)) = line.split_once(".exe") else { continue };
-        let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
-        if name == "explorer" {
-            folder_open |= !args.contains("/desktop");
-        } else if !SERVICES.contains(&name) {
-            return false;
-        }
-    }
-    folder_open
-}
-
-/// Gives the prefix an empty floppy drive, which every PC had when these games were new. LEGO
-/// Chess finds no CD drive on a PC without drive A:.
-pub fn add_floppy_drive(prefix: &Path) {
-    let link = prefix.join("dosdevices/a:");
-    if !link.is_symlink() && std::fs::create_dir_all(prefix.join("floppy")).is_ok() {
-        let _ = std::os::unix::fs::symlink("../floppy", link);
-    }
-}
-
 /// Creates the prefix. Its Desktop, Documents and so on are real folders rather than links to
 /// the user's own, so installers leave no files there and saves stay with the game.
 pub fn create_prefix(wine: &Path, prefix: &Path, windows_version: &str) -> Result<(), String> {
@@ -600,27 +546,6 @@ mod tests {
         assert!(lacks_media_player(&prefix, &b) && !lacks_media_player(&prefix, &a));
         add(&prefix, "windows/syswow64/msdxm.ocx", b"MZ");
         assert!(!lacks_media_player(&prefix, &b));
-        std::fs::remove_dir_all(prefix).unwrap();
-    }
-
-    #[test]
-    fn a_folder_window_does_not_keep_an_installer_open() {
-        let list = |lines: &[&str]| lines.iter().map(|l| l.to_string()).collect::<Vec<_>>();
-        let services = [r"C:\windows\system32\services.exe", r"C:\windows\system32\explorer.exe /desktop"];
-        let window = r"C:\windows\explorer.exe C:\users\me\Start Menu\Programs\LEGO Media";
-        assert!(!only_folder_windows(&list(&services)));
-        assert!(only_folder_windows(&list(&[services[0], services[1], window])));
-        let second_stage = r"C:\users\me\Temp\_INS5576._MP.exe";
-        assert!(!only_folder_windows(&list(&[services[0], window, second_stage])));
-    }
-
-    #[test]
-    fn floppy_drive_is_an_empty_folder() {
-        let prefix = temp_prefix("floppy");
-        std::fs::create_dir_all(prefix.join("dosdevices")).unwrap();
-        add_floppy_drive(&prefix);
-        add_floppy_drive(&prefix);
-        assert_eq!(std::fs::read_dir(prefix.join("dosdevices/a:")).unwrap().count(), 0);
         std::fs::remove_dir_all(prefix).unwrap();
     }
 
