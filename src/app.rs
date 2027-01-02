@@ -1,6 +1,7 @@
 //! Top-level application state, library syncing, playtime tracking, and frame loop.
 use crate::config::{LauncherSettings, Looks};
 use crate::launcher::{self, LaunchMode, LogKind, LogLine, RunningSession};
+use crate::kit;
 use crate::library::{self, GameEntry};
 use crate::pages;
 use crate::saves;
@@ -50,6 +51,8 @@ pub struct App {
     pub running: Option<RunningSession>,
     pub last_log: Vec<LogLine>,
     pub show_log: bool,
+    /// Ask before closing the window ends a running game.
+    asking_to_close: bool,
     pub lightbox: Option<PathBuf>,
     pub toasts: Vec<Toast>,
     pub demo_mode: bool,
@@ -142,6 +145,7 @@ impl App {
             running: None,
             last_log: Vec::new(),
             show_log: false,
+            asking_to_close: false,
             lightbox: None,
             toasts: Vec::new(),
             demo_mode: args.demo,
@@ -347,6 +351,43 @@ impl App {
         }
     }
 
+    /// Closing the window ends the running game, which may not have been saved.
+    fn confirm_close(&mut self, ctx: &egui::Context) {
+        let title = self.running.as_ref().filter(|r| r.is_running()).map(|r| r.title.clone());
+        let Some(title) = title else {
+            if std::mem::take(&mut self.asking_to_close) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            return;
+        };
+        if ctx.input(|i| i.viewport().close_requested()) && !self.asking_to_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.asking_to_close = true;
+        }
+        if !self.asking_to_close {
+            return;
+        }
+        let answer = egui::Modal::new(egui::Id::unique("close modal")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(egui::RichText::new(format!("{title} is still running")).font(theme::semibold(16.0)));
+            ui.add_space(4.0);
+            kit::dim(ui, "Closing Mr. Player ends it. Anything you have not saved in the game is lost.");
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                let stay = kit::button(ui, crate::icons::PLAY, "Keep playing").clicked();
+                let end = kit::danger_button(ui, crate::icons::X, "End game and close", vec2(190.0, 32.0), true).clicked();
+                (stay, end)
+            })
+            .inner
+        });
+        let (stay, end) = answer.inner;
+        if end {
+            self.stop_running();
+        } else if stay || answer.should_close() {
+            self.asking_to_close = false;
+        }
+    }
+
     fn record_play(&mut self, slug: &str, mode: LaunchMode, seconds: u64) {
         if mode != LaunchMode::Play || self.demo_mode {
             return;
@@ -455,14 +496,18 @@ impl eframe::App for App {
 
         pages::game::log_modal(self, &ctx);
         pages::game::lightbox_modal(self, &ctx);
+        self.confirm_close(&ctx);
         shell::toasts(self, ui, body);
         shell::resize_edges(ui, full);
         self.take_picture(&ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if let Some(run) = &self.running {
-            run.stop();
+        if let Some(run) = self.running.take() {
+            if run.is_running() {
+                run.stop();
+            }
+            self.record_play(&run.slug, run.mode, run.elapsed_secs());
         }
     }
 }
