@@ -991,6 +991,9 @@ fn prepare_prefix(tweaks: &WineTweaks, logs: &Arc<Mutex<Vec<LogLine>>>) -> Resul
 #[cfg(not(windows))]
 fn finish_prefix(tweaks: &WineTweaks, logs: &Arc<Mutex<Vec<LogLine>>>) {
     let (wine, prefix) = (&tweaks.wine_bin, &tweaks.prefix);
+    if tweaks.detect_after {
+        crate::wine::wait_installed(wine, prefix);
+    }
     let limit = tweaks.private_display.then_some(std::time::Duration::from_secs(5));
     if !crate::wine::wait_idle(wine, prefix, limit) {
         crate::wine::kill_all(wine, prefix);
