@@ -116,6 +116,15 @@ fn header(app: &mut App, ui: &mut Ui, idx: usize) {
                                 app.launch_selected(LaunchMode::Install, ctx);
                                 ui.close();
                             }
+                            #[cfg(not(windows))]
+                            for index in 0..app.games[idx].more_discs.len() {
+                                let number = app.games[idx].more_discs[index].number;
+                                if ui.button(format!("Install from disc {number}")).clicked() {
+                                    let ctx = ui.ctx().clone();
+                                    app.launch_selected(LaunchMode::MoreDisc(index), ctx);
+                                    ui.close();
+                                }
+                            }
                             if has_autorun && ui.button("Open disc autorun menu").clicked() {
                                 let ctx = ui.ctx().clone();
                                 app.launch_selected(LaunchMode::AutorunMenu, ctx);
@@ -684,6 +693,9 @@ fn files_tab(app: &mut App, ui: &mut Ui, idx: usize) {
         }
         if let Some(iso) = &g.iso_path {
             detail(ui, "Disc image", &iso.file_name().unwrap_or_default().to_string_lossy());
+        }
+        for disc in &g.more_discs {
+            detail(ui, &format!("Disc {}", disc.number), &disc.iso.file_name().unwrap_or_default().to_string_lossy());
         }
         detail(ui, "Extracted disc/", if g.has_disc_dir { "Present (mount-free)" } else { "Not extracted (uses ISO)" });
         if let Some(installer) = &g.manifest.installer {

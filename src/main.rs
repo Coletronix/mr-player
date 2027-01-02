@@ -5,6 +5,7 @@ mod app;
 mod config;
 mod demo;
 mod icons;
+mod iso;
 mod kit;
 mod launcher;
 mod library;

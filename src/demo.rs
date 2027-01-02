@@ -29,6 +29,7 @@ pub fn fill(settings: &mut LauncherSettings) -> Vec<GameEntry> {
             installed_args: String::new(),
             copy_protected: false,
             bad_sectors: None,
+            more_discs: Vec::new(),
             demo: true,
         },
         GameEntry {
@@ -55,6 +56,7 @@ pub fn fill(settings: &mut LauncherSettings) -> Vec<GameEntry> {
             installed_args: String::new(),
             copy_protected: false,
             bad_sectors: None,
+            more_discs: Vec::new(),
             demo: true,
         },
         GameEntry {
@@ -81,6 +83,7 @@ pub fn fill(settings: &mut LauncherSettings) -> Vec<GameEntry> {
             installed_args: String::new(),
             copy_protected: false,
             bad_sectors: None,
+            more_discs: Vec::new(),
             demo: true,
         },
         GameEntry {
@@ -107,6 +110,7 @@ pub fn fill(settings: &mut LauncherSettings) -> Vec<GameEntry> {
             installed_args: String::new(),
             copy_protected: false,
             bad_sectors: None,
+            more_discs: Vec::new(),
             demo: true,
         },
     ];

@@ -314,7 +314,8 @@ impl App {
         if !self.demo_mode
             && let Some(pos) = self.games.iter().position(|g| g.slug() == session.slug) {
                 let dir = self.games[pos].dir.clone();
-                if let Some(refreshed) = library::load_game_dir(&dir) {
+                if let Some(mut refreshed) = library::load_game_dir(&dir) {
+                    refreshed.more_discs = std::mem::take(&mut self.games[pos].more_discs);
                     self.games[pos] = refreshed;
                 }
                 if session.then_play && !session.was_cancelled() && !self.games[pos].copy_protected {

@@ -84,7 +84,17 @@ pub struct GameEntry {
     /// Which sectors of a SafeDisc game's disc are unreadable. With this list its check can pass.
     #[cfg_attr(windows, allow(dead_code))]
     pub bad_sectors: Option<PathBuf>,
+    /// The game's other discs, found next to it.
+    pub more_discs: Vec<MoreDisc>,
     pub demo: bool,
+}
+
+/// Another disc of a game, such as an expansion or the second of a set.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MoreDisc {
+    pub iso: PathBuf,
+    pub label: String,
+    pub number: u32,
 }
 
 impl GameEntry {
@@ -153,6 +163,7 @@ impl GameEntry {
 pub fn scan_library(settings: &LauncherSettings) -> Vec<GameEntry> {
     let mut games = Vec::new();
     let mut seen_dirs = std::collections::BTreeSet::new();
+    let mut loose = Vec::new();
 
     for root in settings.library_dirs() {
         if !root.is_dir() {
@@ -169,6 +180,10 @@ pub fn scan_library(settings: &LauncherSettings) -> Vec<GameEntry> {
         let Ok(read_dir) = std::fs::read_dir(&root) else { continue };
         for item in read_dir.flatten() {
             let path = item.path();
+            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("iso")) && path.is_file() {
+                loose.push(path);
+                continue;
+            }
             if !path.is_dir() {
                 continue;
             }
@@ -187,6 +202,15 @@ pub fn scan_library(settings: &LauncherSettings) -> Vec<GameEntry> {
         }
     }
 
+    for iso in loose {
+        let Ok(label) = crate::iso::Iso::open(&iso).map(|disc| disc.label) else { continue };
+        for game in &mut games {
+            if let Some(number) = crate::iso::disc_of_same_set(&game.manifest.volume_label, &label) {
+                game.more_discs.push(MoreDisc { iso: iso.clone(), label: label.clone(), number });
+                game.more_discs.sort_by_key(|d| d.number);
+            }
+        }
+    }
     games.sort_by_key(|a| a.title().to_ascii_lowercase());
     games
 }
@@ -288,6 +312,7 @@ pub fn load_game_dir(dir: &Path) -> Option<GameEntry> {
         installed_args,
         copy_protected,
         bad_sectors,
+        more_discs: Vec::new(),
         demo: false,
     })
 }

@@ -20,6 +20,8 @@ pub enum LaunchMode {
     AutorunMenu,
     Winecfg,
     ResetPrefix,
+    /// Runs the setup of one of the game's other discs, by its place in `more_discs`.
+    MoreDisc(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +122,8 @@ pub struct WineTweaks {
     pub title: String,
     pub disc_dir: Option<PathBuf>,
     pub iso_path: Option<PathBuf>,
+    /// Fill `disc_dir` from `iso_path` first.
+    pub unpack: bool,
     /// The game checks its disc with SafeDisc, so its prefix needs the replacement driver.
     pub safedisc: bool,
     pub volume_label: String,
@@ -310,6 +314,7 @@ fn build_windows_plan(
             title: game.title().to_owned(),
             disc_dir: disc_dir.clone(),
             iso_path: game.iso_path.clone(),
+            unpack: false,
             safedisc: false,
             volume_label: game.manifest.volume_label.clone(),
             initial_version: game.manifest.win_compat.clone(),
@@ -339,6 +344,23 @@ fn build_windows_plan(
         let exe = if mode == LaunchMode::Winecfg {
             args.push("winecfg".into());
             None
+        } else if let LaunchMode::MoreDisc(index) = mode {
+            let disc = game.more_discs.get(index).ok_or("That disc is no longer there. Rescan the library.")?;
+            if installed.is_none() {
+                return Err(format!("Install {} from its first disc before adding disc {}.", game.title(), disc.number));
+            }
+            let program = crate::iso::Iso::open(&disc.iso)?
+                .start_program()
+                .ok_or_else(|| format!("Disc {} has no setup program.", disc.number))?;
+            let folder = crate::iso::unpack_dir(&crate::wine::record_root(&prefix), &disc.label);
+            notes.push(format!("Disc {} in drive D: ({})", disc.number, disc.iso.display()));
+            launch_cwd = folder.clone();
+            tweaks.disc_dir = Some(folder);
+            tweaks.iso_path = Some(disc.iso.clone());
+            tweaks.volume_label = disc.label.clone();
+            tweaks.unpack = true;
+            tweaks.detect_after = true;
+            Some(format!("D:\\{}", program.replace('/', "\\")))
         } else if let Some(custom) = custom {
             let path = Path::new(custom);
             notes.push(format!("Custom executable: {custom}"));
@@ -430,6 +452,7 @@ fn build_windows_plan(
                 LaunchMode::Install => args.push("--install".into()),
                 LaunchMode::AutorunMenu => args.push("--menu".into()),
                 LaunchMode::ResetPrefix => args.push("--reset".into()),
+                LaunchMode::MoreDisc(_) => {}
             }
             args.extend(split_args(&profile.extra_args));
             (PathBuf::from("bash"), args)
@@ -967,6 +990,17 @@ fn generate_dosbox_conf(profile: &LaunchProfile, staging: bool, autoexec: &str) 
 fn prepare_prefix(tweaks: &WineTweaks, logs: &Arc<Mutex<Vec<LogLine>>>) -> Result<(), String> {
     use std::time::Duration;
     let (wine, prefix) = (&tweaks.wine_bin, &tweaks.prefix);
+    if tweaks.unpack
+        && let (Some(iso), Some(folder)) = (&tweaks.iso_path, &tweaks.disc_dir)
+        && !folder.is_dir()
+    {
+        push_log(logs, LogKind::Info, "Copying the disc's files (first time only)…".into());
+        // Under another name until it is whole, so an interrupted copy is not taken for the disc.
+        let partial = folder.with_extension("partial");
+        let _ = std::fs::remove_dir_all(&partial);
+        crate::iso::Iso::open(iso)?.unpack(&partial)?;
+        std::fs::rename(&partial, folder).map_err(|e| format!("Could not create {}: {e}", folder.display()))?;
+    }
     if !prefix.join("drive_c/windows").is_dir() {
         push_log(logs, LogKind::Info, "Creating the game's Wine prefix (first run only)…".into());
         crate::wine::create_prefix(wine, prefix, &tweaks.initial_version)?;
@@ -1464,6 +1498,7 @@ mod tests {
             installed_args: String::new(),
             copy_protected: false,
             bad_sectors: None,
+            more_discs: Vec::new(),
             demo: false,
         };
         let mut profile = LaunchProfile::default();
@@ -1508,6 +1543,7 @@ mod tests {
             installed_args: "-cd".into(),
             copy_protected: false,
             bad_sectors: None,
+            more_discs: Vec::new(),
             demo: false,
         };
         let tools = Tools {
@@ -1591,6 +1627,23 @@ mod tests {
         assert_eq!(plan.args, [r"D:\Sub\Setup.exe"]);
         assert_eq!(plan.cwd, game.dir.join("disc/Sub"));
         assert!(plan.wine_reg_tweaks.unwrap().detect_after);
+        std::fs::remove_dir_all(&game.dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn another_disc_is_installed_into_the_same_prefix() {
+        let (mut game, tools) = installed_game("disc2");
+        let iso = game.dir.join("Disc 2.iso");
+        std::fs::write(&iso, crate::iso::tests::sample("GAME_CD2")).unwrap();
+        game.more_discs.push(crate::library::MoreDisc { iso: iso.clone(), label: "GAME_CD2".into(), number: 2 });
+        let plan = build_plan(&game, &LaunchProfile::default(), &tools, LaunchMode::MoreDisc(0)).unwrap();
+        assert_eq!(plan.args, [r"D:\setup.exe"]);
+        let tweaks = plan.wine_reg_tweaks.unwrap();
+        assert_eq!(tweaks.disc_dir, Some(game.dir.join("discs/game-cd2")));
+        assert_eq!((tweaks.iso_path, tweaks.volume_label.as_str()), (Some(iso), "GAME_CD2"));
+        game.installed_exe = None;
+        assert!(build_plan(&game, &LaunchProfile::default(), &tools, LaunchMode::MoreDisc(0)).is_err());
         std::fs::remove_dir_all(&game.dir).unwrap();
     }
 
