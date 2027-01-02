@@ -212,6 +212,7 @@ pub fn load_game_dir(dir: &Path) -> Option<GameEntry> {
         if m.slug.trim().is_empty() {
             m.slug = slugify(&m.title);
         }
+        use_disc_within(dir, &mut m);
         m
     } else {
         // Fallback: recognize folders that hold a Mr. Ripper play.sh or ISO disc image.
@@ -289,6 +290,52 @@ pub fn load_game_dir(dir: &Path) -> Option<GameEntry> {
         bad_sectors,
         demo: false,
     })
+}
+
+/// A collection or demo disc holds several whole discs in folders, and its own installer only sets
+/// up a menu. If the game's title names one of those, that folder becomes the game's disc.
+fn use_disc_within(dir: &Path, manifest: &mut GameManifest) {
+    let disc_dir = manifest.disc_dir.clone().unwrap_or_else(|| "disc".into());
+    let Some(installer) = &manifest.installer else { return };
+    let same = |name: &str| slugify(name) == slugify(&manifest.title);
+    let main = dir.join(&disc_dir).join(installer);
+    // Most installers do not say what they install; then there is nothing to go by.
+    if main.parent().and_then(installer_name).is_none_or(|name| same(&name)) {
+        return;
+    }
+    let folders = |path: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(path).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()
+    };
+    let outer = folders(&dir.join(&disc_dir));
+    let inner: Vec<PathBuf> = outer.iter().flat_map(|path| folders(path)).collect();
+    let Some(found) = outer.iter().chain(&inner).find(|path| {
+        file_named(path, "autorun.inf").is_some() && installer_name(path).is_some_and(|name| same(&name))
+    }) else {
+        return;
+    };
+    let (Some(setup), Ok(rel)) = (file_named(found, "setup.exe"), found.strip_prefix(dir)) else { return };
+    manifest.disc_dir = Some(rel.to_string_lossy().into_owned());
+    manifest.installer = setup.file_name().map(|n| n.to_string_lossy().into_owned());
+    manifest.autorun = None;
+    manifest.executable = None;
+}
+
+/// What the InstallShield installer in this folder says it installs.
+fn installer_name(folder: &Path) -> Option<String> {
+    let text = std::fs::read(file_named(folder, "setup.ini")?).ok()?;
+    String::from_utf8_lossy(&text).lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key.trim().eq_ignore_ascii_case("AppName") && !value.trim().is_empty()).then(|| value.trim().to_owned())
+    })
+}
+
+/// A file by its name on the disc, whose letter case may differ.
+fn file_named(folder: &Path, name: &str) -> Option<PathBuf> {
+    std::fs::read_dir(folder)
+        .ok()?
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name))
+        .map(|e| e.path())
 }
 
 fn find_wine_state(dir: &Path, slug: &str) -> (Option<PathBuf>, Option<String>) {
@@ -452,6 +499,44 @@ pub fn load_icon_image(path: &Path) -> Option<eframe::egui::ColorImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder with these files, each given as path and contents.
+    fn game_folder(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mr-player-library-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (path, text) in files {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn finds_the_game_on_a_disc_of_several_games() {
+        let json = |title: &str| format!(r#"{{"title":"{title}","platform":"WindowsPc","disc_dir":"disc","autorun":"AutoPlay.exe","installer":"Setup.exe"}}"#);
+        let dir = game_folder("collection", &[
+            ("game.json", &json("LEGO Chess")),
+            ("disc/Setup.ini", "[Startup]\r\nAppName=LEGO Software Demo\r\n"),
+            ("disc/Setup.exe", ""),
+            ("disc/Demos/CREATOR/SETUP.INI", "[Startup]\r\nAppName=LEGO Creator"),
+            ("disc/Demos/CREATOR/AUTORUN.INF", ""),
+            ("disc/Demos/CHESS/SETUP.INI", "[Startup]\r\nAppName=LEGO Chess\r\n"),
+            ("disc/Demos/CHESS/AUTORUN.INF", ""),
+            ("disc/Demos/CHESS/SETUP.EXE", ""),
+        ]);
+        let game = load_game_dir(&dir).unwrap();
+        assert_eq!(game.manifest.disc_dir.as_deref(), Some("disc/Demos/CHESS"));
+        assert_eq!(game.manifest.installer.as_deref(), Some("SETUP.EXE"));
+        assert!(game.has_disc_dir);
+
+        // The disc's own name, or one it knows nothing about, keeps the main installer.
+        for title in ["LEGO Software Demo", "Another Game"] {
+            std::fs::write(dir.join("game.json"), json(title)).unwrap();
+            assert_eq!(load_game_dir(&dir).unwrap().manifest.installer.as_deref(), Some("Setup.exe"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn parses_mr_ripper_manifest() {
