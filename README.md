@@ -48,9 +48,30 @@ Optional Linux enhancements:
 sudo apt install wine winetricks gamescope mangohud vkbasalt gamemode dosbox-staging
 ```
 
+`mr-player --play NAME` starts a game right away, for a desktop shortcut for example.
+
+## Games on several discs
+
+Put the image of a second or later disc next to the game folders. If its volume label differs from the game's only in the
+number (`UT_GOTY_CD1`, `UT_GOTY_CD2`), the game's **⋯** menu offers **Install from disc 2**.
+
 ## SafeDisc games on Linux
 
 SafeDisc checks for errors pressed into the original disc, which an ISO cannot hold. If the game folder has a
 `bad-sectors.txt` listing them (`first last` sector per line), Mr. Player shows the ISO to Wine as a CD drive with those
 errors and the game's own check can pass. The first launch downloads
 [SafeDiscShim](https://github.com/RibShark/SafeDiscShim) (GPL-3.0) in place of SafeDisc's Windows driver; this needs `curl`.
+
+## Trying real games without touching your own setup
+
+`scripts/check-games` runs Mr. Player on a hidden screen with silent sound, its own settings and its own Wine prefixes, and
+can press keys and take pictures. Only the work folder can be written. It needs `bwrap`, `Xvfb`, PipeWire, WirePlumber and
+ImageMagick.
+
+```bash
+mkdir -p work/games && cp -r "/path/to/a/ripped game" work/games/ && cp target/release/mr-player work/
+mkdir -p work/home/.config/mr-ripper && echo "{\"games_dir\": \"$PWD/work/games\"}" > work/home/.config/mr-ripper/settings.json
+SCREEN=1920x1080 scripts/check-games/sandbox.sh work "$PWD/scripts/check-games/serve.sh" --play "ripped game" &
+scripts/check-games/drive.sh work 'sleep 20; shot menu; xi key Return'   # work/shots/menu.png
+touch work/cmd/quit
+```
