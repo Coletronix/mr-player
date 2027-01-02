@@ -1,6 +1,6 @@
 //! Top-level application state, library syncing, playtime tracking, and frame loop.
 use crate::config::{LauncherSettings, Looks};
-use crate::launcher::{self, LaunchMode, LogLine, RunningSession};
+use crate::launcher::{self, LaunchMode, LogKind, LogLine, RunningSession};
 use crate::library::{self, GameEntry};
 use crate::pages;
 use crate::saves;
@@ -257,11 +257,19 @@ impl App {
     }
 
     pub fn toast(&mut self, level: ToastLevel, text: impl Into<String>) {
-        self.toasts.push(Toast {
-            level,
-            text: text.into(),
-            until: self.now + 4.2,
-        });
+        let text = text.into();
+        // Long enough to read it.
+        let until = self.now + 4.2 + text.len() as f64 / 20.0;
+        self.toasts.push(Toast { level, text, until });
+    }
+
+    /// Shows what went wrong around a launch, which would otherwise only be in its log.
+    fn show_alerts(&mut self) {
+        let alerts = self.running.as_ref().map(RunningSession::new_alerts).unwrap_or_default();
+        for line in alerts {
+            let level = if line.kind == LogKind::Error { ToastLevel::Error } else { ToastLevel::Warning };
+            self.toast(level, line.text);
+        }
     }
 
     pub fn game_icon_texture(&mut self, ctx: &egui::Context, idx: usize) -> Option<egui::TextureHandle> {
@@ -295,20 +303,16 @@ impl App {
 
     fn poll_running(&mut self, ctx: &egui::Context) {
         let finished = self.running.as_ref().is_some_and(|r| !r.is_running());
+        self.show_alerts();
         if !finished {
             return;
         }
         let Some(session) = self.running.take() else { return };
         self.last_log = session.log_snapshot();
-        let elapsed = session.elapsed_secs();
-        let exit = session.exit_code.lock().ok().and_then(|g| *g).filter(|_| !session.was_cancelled());
-
-        if session.mode == LaunchMode::Play && !self.demo_mode {
-            let meta = self.settings.meta_mut(&session.slug);
-            meta.playtime_secs = meta.playtime_secs.saturating_add(elapsed);
-            meta.last_played_unix = Some(saves::now_unix());
-            meta.launch_count = meta.launch_count.saturating_add(1);
-            self.settings.save();
+        let code = session.exit_code.lock().ok().and_then(|g| *g);
+        let exit = code.filter(|_| !session.was_cancelled());
+        if code.is_some() {
+            self.record_play(&session.slug, session.mode, session.elapsed_secs());
         }
         // Re-scan this game's prefix/installed_exe in case an install just completed.
         if !self.demo_mode
@@ -318,7 +322,7 @@ impl App {
                     refreshed.more_discs = std::mem::take(&mut self.games[pos].more_discs);
                     self.games[pos] = refreshed;
                 }
-                if session.then_play && !session.was_cancelled() && !self.games[pos].copy_protected {
+                if session.then_play && exit.is_some() && !self.games[pos].copy_protected {
                     if self.games[pos].installed_exe.is_some() {
                         self.selected = Some(pos);
                         self.launch_selected(LaunchMode::Play, ctx.clone());
@@ -337,8 +341,21 @@ impl App {
                 ToastLevel::Warning,
                 format!("{} exited (code {code}) — check launch log if needed", session.title),
             ),
-            None => self.toast(ToastLevel::Warning, format!("{} stopped", session.title)),
+            None if session.was_cancelled() => self.toast(ToastLevel::Info, format!("{} stopped", session.title)),
+            // It never started, and the alert above says why.
+            None => {}
         }
+    }
+
+    fn record_play(&mut self, slug: &str, mode: LaunchMode, seconds: u64) {
+        if mode != LaunchMode::Play || self.demo_mode {
+            return;
+        }
+        let meta = self.settings.meta_mut(slug);
+        meta.playtime_secs = meta.playtime_secs.saturating_add(seconds);
+        meta.last_played_unix = Some(saves::now_unix());
+        meta.launch_count = meta.launch_count.saturating_add(1);
+        self.settings.save();
     }
 
     fn apply_looks(&mut self, ctx: &egui::Context) {

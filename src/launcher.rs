@@ -37,6 +37,8 @@ pub enum LogKind {
 pub struct LogLine {
     pub kind: LogKind,
     pub text: String,
+    /// Already shown to the user outside the log.
+    pub told: bool,
 }
 
 /// Shown instead of starting a SafeDisc game, which would only crash.
@@ -85,6 +87,18 @@ impl RunningSession {
         if let Some((wine, prefix)) = &self.wine {
             crate::wine::kill_all(wine, prefix);
         }
+    }
+
+    /// Warnings and errors of Mr. Player's own that came up since the last call, for the window.
+    pub fn new_alerts(&self) -> Vec<LogLine> {
+        let Ok(mut log) = self.logs.lock() else { return Vec::new() };
+        log.iter_mut()
+            .filter(|line| !line.told && matches!(line.kind, LogKind::Warn | LogKind::Error))
+            .map(|line| {
+                line.told = true;
+                line.clone()
+            })
+            .collect()
     }
 
     pub fn log_snapshot(&self) -> Vec<LogLine> {
@@ -1169,7 +1183,7 @@ pub fn spawn(
             return;
         }
         if cancelled_t.load(Ordering::Relaxed) {
-            push_log(&logs_t, LogKind::Warn, "Launch cancelled before start.".into());
+            push_log(&logs_t, LogKind::Warn, "Stopped before the game had started.".into());
             write_last_log(&logs_t);
             finished_t.store(true, Ordering::Relaxed);
             ctx.request_repaint();
@@ -1267,11 +1281,7 @@ pub fn spawn(
                         if let Ok(mut ec) = exit_t.lock() {
                             *ec = Some(code);
                         }
-                        push_log(
-                            &logs_t,
-                            if st.success() { LogKind::Info } else { LogKind::Warn },
-                            format!("Process exited with status {code}"),
-                        );
+                        push_log(&logs_t, LogKind::Info, format!("Process exited with status {code}"));
                     }
                     Err(e) => {
                         push_log(&logs_t, LogKind::Error, format!("Wait failed: {e}"));
@@ -1404,7 +1414,7 @@ fn write_last_log(logs: &Arc<Mutex<Vec<LogLine>>>) {
 
 fn push_log(logs: &Arc<Mutex<Vec<LogLine>>>, kind: LogKind, text: String) {
     if let Ok(mut g) = logs.lock() {
-        g.push(LogLine { kind, text });
+        g.push(LogLine { kind, text, told: false });
         if g.len() > 600 {
             let drop_n = g.len() - 500;
             g.drain(0..drop_n);
@@ -1627,6 +1637,26 @@ mod tests {
         assert_eq!(plan.args, [r"D:\Sub\Setup.exe"]);
         assert_eq!(plan.cwd, game.dir.join("disc/Sub"));
         assert!(plan.wine_reg_tweaks.unwrap().detect_after);
+        std::fs::remove_dir_all(&game.dir).unwrap();
+    }
+
+    /// Without a working Wine there is nothing to run; the reason has to reach the window.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_start_says_why() {
+        let (mut game, mut tools) = installed_game("no-wine");
+        tools.wine = Some("/nonexistent/wine".into());
+        tools.gamescope = None;
+        game.wine_prefix = Some(game.dir.join("fresh/prefix"));
+        game.installed_exe = None;
+        let plan = build_plan(&game, &LaunchProfile::default(), &tools, LaunchMode::Install).unwrap();
+        let session = spawn(&game, LaunchMode::Install, plan, Default::default()).unwrap();
+        while session.is_running() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let alerts = session.new_alerts();
+        assert!(alerts.len() == 1 && alerts[0].text.contains("could not create its prefix"), "{alerts:?}");
+        assert!(session.new_alerts().is_empty() && !session.was_cancelled());
         std::fs::remove_dir_all(&game.dir).unwrap();
     }
 
