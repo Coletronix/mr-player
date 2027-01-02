@@ -191,6 +191,15 @@ pub fn scan_library(settings: &LauncherSettings) -> Vec<GameEntry> {
     games
 }
 
+/// The game with this slug or title, or else the first whose title contains the name.
+pub fn find_by_name(games: &[GameEntry], name: &str) -> Option<usize> {
+    let name = name.trim().to_lowercase();
+    games
+        .iter()
+        .position(|g| g.slug().to_lowercase() == name || g.title().to_lowercase() == name)
+        .or_else(|| games.iter().position(|g| !name.is_empty() && g.title().to_lowercase().contains(&name)))
+}
+
 /// Loads a single Mr. Ripper game folder (with `game.json`, or fallback detection).
 pub fn load_game_dir(dir: &Path) -> Option<GameEntry> {
     let manifest_path = dir.join("game.json");

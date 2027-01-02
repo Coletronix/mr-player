@@ -59,6 +59,8 @@ pub struct App {
     shot: Option<PathBuf>,
     shot_after: f64,
     shot_sent: bool,
+    /// Name of a game to start once the window is open.
+    play_first: Option<String>,
     applied: Option<theme::Tokens>,
 }
 
@@ -96,10 +98,7 @@ impl App {
         }
 
         let selected = if let Some(ref want) = args.game {
-            let low = want.to_ascii_lowercase();
-            games
-                .iter()
-                .position(|g| g.slug().eq_ignore_ascii_case(&low) || g.title().to_ascii_lowercase().contains(&low))
+            library::find_by_name(&games, want)
                 .or_else(|| (!games.is_empty()).then_some(0))
         } else if !games.is_empty() {
             Some(0)
@@ -152,6 +151,7 @@ impl App {
             shot: args.shot,
             shot_after: args.shot_after,
             shot_sent: false,
+            play_first: args.game.filter(|_| args.play),
             applied: None,
         }
     }
@@ -389,6 +389,15 @@ impl eframe::App for App {
         self.now = ctx.input(|i| i.time);
         self.apply_looks(&ctx);
         self.poll_running(&ui.ctx().clone());
+        if let Some(name) = self.play_first.take() {
+            match library::find_by_name(&self.games, &name) {
+                Some(idx) => {
+                    self.selected = Some(idx);
+                    self.launch_selected(LaunchMode::Play, ctx.clone());
+                }
+                None => self.toast(ToastLevel::Error, format!("No game called \"{name}\" was found")),
+            }
+        }
 
         // Support dropping game folders onto the window
         let dropped: Vec<PathBuf> = ctx.input(|i| {

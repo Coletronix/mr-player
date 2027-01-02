@@ -34,6 +34,8 @@ pub struct Args {
     pub view: Option<String>,
     pub tab: Option<String>,
     pub game: Option<String>,
+    /// Start the game named by `game` right away.
+    pub play: bool,
     pub size: Option<[f32; 2]>,
 }
 
@@ -61,6 +63,11 @@ fn parse_args() -> Result<Args, String> {
             "--view" => parsed.view = Some(value()?),
             "--tab" => parsed.tab = Some(value()?),
             "--game" => parsed.game = Some(value()?),
+            "--play" => {
+                parsed.game = Some(value()?);
+                parsed.view = Some("game".into());
+                parsed.play = true;
+            }
             "--size" => {
                 let size = value()?;
                 let (w, h) = size.split_once('x').ok_or("--size takes WIDTHxHEIGHT")?;
@@ -70,7 +77,7 @@ fn parse_args() -> Result<Args, String> {
                 ]);
             }
             "--help" | "-h" => {
-                println!("mr-player [--demo] [--theme ID] [--view library|game|settings] [--game NAME]");
+                println!("mr-player [--demo] [--theme ID] [--view library|game|settings] [--game NAME] [--play NAME]");
                 std::process::exit(0);
             }
             "--version" => {
