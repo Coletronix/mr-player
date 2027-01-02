@@ -36,6 +36,10 @@ fn base_config_dir() -> PathBuf {
 }
 
 fn base_data_dir() -> PathBuf {
+    // Tests must not write to the user's own folders.
+    if cfg!(test) {
+        return std::env::temp_dir().join("mr-player-test-data");
+    }
     let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     let base = if cfg!(windows) {
         var("LOCALAPPDATA").or_else(|| var("APPDATA"))
