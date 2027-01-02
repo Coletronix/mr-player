@@ -59,7 +59,7 @@ fn general(app: &mut App, ui: &mut Ui) {
     .changed()
     {
         app.settings.save();
-        app.rescan();
+        app.rescan(ui.ctx());
     }
 
     section(ui, "Extra game folders");
@@ -80,12 +80,12 @@ fn general(app: &mut App, ui: &mut Ui) {
         if let Some(i) = remove_idx {
             app.settings.extra_dirs.remove(i);
             app.settings.save();
-            app.rescan();
+            app.rescan(ui.ctx());
         }
     }
     ui.add_space(4.0);
     if kit::button(ui, icons::FOLDER_PLUS, "Add folder…").clicked() {
-        app.pick_extra_folder();
+        app.pick_extra_folder(ui.ctx());
     }
 
     appearance(app, ui);

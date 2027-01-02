@@ -31,13 +31,29 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     column(ui, "library", 960.0, |ui| {
         kit::heading(ui, "Game Library", 22.0, |ui| {
             if kit::button(ui, icons::FOLDER_PLUS, "Add folder").clicked() {
-                app.pick_extra_folder();
+                app.pick_extra_folder(ui.ctx());
             }
             if kit::button(ui, icons::REFRESH, "Rescan").clicked() {
-                app.rescan();
+                app.rescan(ui.ctx());
             }
         });
         ui.add_space(6.0);
+
+        for (_, text) in &app.problems {
+            kit::notice(ui, icons::WARNING, t().warning, text);
+            ui.add_space(6.0);
+        }
+        if let Some((folders, seconds)) = app.scanning()
+            && (seconds >= 4 || app.games.is_empty())
+        {
+            let names: Vec<_> = folders.iter().map(|f| f.display().to_string()).collect();
+            let hint = if seconds >= 4 { " A network drive can take a while to answer; the rest of Mr. Player works meanwhile." } else { "" };
+            kit::notice(ui, icons::REFRESH, t().accent_ink, &format!("Looking for games in {}…{hint}", names.join(", ")));
+            ui.add_space(6.0);
+            if app.games.is_empty() {
+                return;
+            }
+        }
 
         if app.games.is_empty() {
             empty_state(app, ui);
@@ -187,7 +203,7 @@ fn game_card(app: &mut App, ui: &mut Ui, idx: usize, width: f32) -> CardAction {
     let title_galley = elide(ui, &title, theme::semibold(14.5), tokens.text, text_room);
     ui.painter().galley(pos2(text_left, rect.top() + 14.0), title_galley, tokens.text);
 
-    let sub = format!("{}  ·  {}", platform.label(), bytes(size));
+    let sub = if size > 0 { format!("{}  ·  {}", platform.label(), bytes(size)) } else { platform.label().to_owned() };
     let sub_galley = elide(ui, &sub, theme::body(11.5), tokens.dim, text_room);
     ui.painter().galley(pos2(text_left, rect.top() + 36.0), sub_galley, tokens.dim);
 
@@ -273,7 +289,7 @@ fn empty_state(app: &mut App, ui: &mut Ui) {
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
                     if kit::button(ui, icons::FOLDER_PLUS, "Add game folder…").clicked() {
-                        app.pick_extra_folder();
+                        app.pick_extra_folder(ui.ctx());
                     }
                 });
             });

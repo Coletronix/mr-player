@@ -1,7 +1,8 @@
 //! Scanning Mr. Ripper game folders, reading `game.json`, and loading game icons.
-use crate::config::{LauncherSettings, mr_ripper_data_dir};
+use crate::config::mr_ripper_data_dir;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Mirrors `mrr_core::GamePlatform` from Mr. Ripper.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -69,10 +70,13 @@ pub struct GameManifest {
 #[derive(Clone, Debug)]
 pub struct GameEntry {
     pub dir: PathBuf,
+    /// The library folder it was found in.
+    pub root: PathBuf,
     pub manifest: GameManifest,
-    pub icon_path: Option<PathBuf>,
+    pub icon: Option<Arc<eframe::egui::ColorImage>>,
     pub iso_path: Option<PathBuf>,
     pub has_disc_dir: bool,
+    /// 0 until it has been added up, which takes a while on a network drive.
     pub size_bytes: u64,
     pub wine_prefix: Option<PathBuf>,
     pub installed_exe: Option<String>,
@@ -159,60 +163,105 @@ impl GameEntry {
     }
 }
 
-/// Scans all configured library folders for Mr. Ripper games.
-pub fn scan_library(settings: &LauncherSettings) -> Vec<GameEntry> {
-    let mut games = Vec::new();
-    let mut seen_dirs = std::collections::BTreeSet::new();
-    let mut loose = Vec::new();
+/// What one library folder holds.
+#[derive(Debug, Default)]
+pub struct Found {
+    pub games: Vec<GameEntry>,
+    /// Disc images next to the game folders: image and volume label.
+    pub loose: Vec<(PathBuf, String)>,
+    /// What the user should know, in plain words.
+    pub problems: Vec<String>,
+}
 
-    for root in settings.library_dirs() {
-        if !root.is_dir() {
+/// Looks for Mr. Ripper games in one library folder. Can take long on a network drive.
+pub fn scan_folder(root: &Path) -> Found {
+    let mut found = Found::default();
+    let list = match std::fs::read_dir(root) {
+        Ok(list) => list,
+        Err(e) => {
+            found.problems.push(format!(
+                "{} cannot be opened ({}). If it is on a network drive or an external disk, connect that and press Rescan.",
+                root.display(),
+                e.to_string().split(" (os").next().unwrap_or_default().to_lowercase()
+            ));
+            return found;
+        }
+    };
+    // If the user added a single game folder directly, support that too.
+    if root.join("game.json").is_file() {
+        found.add(root);
+        return found;
+    }
+    for path in list.flatten().map(|item| item.path()) {
+        // Skip hidden folders like `.Trash-1000`
+        if path.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
             continue;
         }
-        // If the user added a single game folder directly, support that too.
-        if root.join("game.json").is_file() {
-            if let Some(entry) = load_game_dir(&root)
-                && seen_dirs.insert(entry.dir.clone()) {
-                    games.push(entry);
-                }
-            continue;
-        }
-        let Ok(read_dir) = std::fs::read_dir(&root) else { continue };
-        for item in read_dir.flatten() {
-            let path = item.path();
-            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("iso")) && path.is_file() {
-                loose.push(path);
-                continue;
-            }
-            if !path.is_dir() {
-                continue;
-            }
-            // Skip hidden folders like `.Trash-1000`
-            if path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with('.'))
-            {
-                continue;
-            }
-            if let Some(entry) = load_game_dir(&path)
-                && seen_dirs.insert(entry.dir.clone()) {
-                    games.push(entry);
-                }
+        if path.is_dir() {
+            found.add(&path);
+        } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("iso"))
+            && let Ok(disc) = crate::iso::Iso::open(&path)
+        {
+            found.loose.push((path, disc.label));
         }
     }
+    found
+}
 
-    for iso in loose {
-        let Ok(label) = crate::iso::Iso::open(&iso).map(|disc| disc.label) else { continue };
-        for game in &mut games {
-            if let Some(number) = crate::iso::disc_of_same_set(&game.manifest.volume_label, &label) {
-                game.more_discs.push(MoreDisc { iso: iso.clone(), label: label.clone(), number });
-                game.more_discs.sort_by_key(|d| d.number);
-            }
+impl Found {
+    fn add(&mut self, dir: &Path) {
+        let game = load_game_dir(dir);
+        if let Some(text) = problem(dir, game.as_ref()) {
+            self.problems.push(text);
         }
+        self.games.extend(game);
     }
-    games.sort_by_key(|a| a.title().to_ascii_lowercase());
-    games
+}
+
+/// Why a rip will not work, or only partly.
+fn problem(dir: &Path, game: Option<&GameEntry>) -> Option<String> {
+    let name = game.map_or_else(|| folder_title(dir), |g| g.title().to_owned());
+    let damaged = read_manifest(dir).is_some_and(|m| m.is_none());
+    let Some(game) = game else {
+        return damaged.then(|| format!("{name} cannot be used: its game.json is damaged and there is no disc image. Rip the disc again."));
+    };
+    if !game.has_disc_dir && game.iso_path.is_none() {
+        return Some(format!("{name} has neither its disc files nor a disc image. Rip the disc again."));
+    }
+    if damaged {
+        return Some(format!("{name} has a damaged game.json, so Mr. Player had to guess how to start it. Ripping the disc again fixes that."));
+    }
+    let disc = dir.join(game.manifest.disc_dir.as_deref().unwrap_or("disc"));
+    if let Some(setup) = game.manifest.installer.as_ref().filter(|s| game.has_disc_dir && !disc.join(s).is_file()) {
+        return Some(format!("{name} is missing {setup} from its disc files, so the copy is not complete. Rip the disc again."));
+    }
+    let iso = game.iso_path.as_ref().filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("iso")))?;
+    let whole = crate::iso::Iso::open(iso).is_ok_and(|disc| disc.is_whole());
+    (game.manifest.platform == GamePlatform::WindowsPc && !whole)
+        .then(|| format!("The disc image of {name} is cut short or damaged. The game may ask for its disc. Rip it again."))
+}
+
+/// Gives each game the loose images that are other discs of its set.
+pub fn assign_discs(games: &mut [GameEntry], loose: &[(PathBuf, String)]) {
+    for game in games {
+        game.more_discs = loose
+            .iter()
+            .filter_map(|(iso, label)| {
+                let number = crate::iso::disc_of_same_set(&game.manifest.volume_label, label)?;
+                Some(MoreDisc { iso: iso.clone(), label: label.clone(), number })
+            })
+            .collect();
+        game.more_discs.sort_by_key(|d| d.number);
+    }
+}
+
+/// The folder's `game.json`: `None` without one, `Some(None)` if it cannot be read.
+fn read_manifest(dir: &Path) -> Option<Option<GameManifest>> {
+    match std::fs::read(dir.join("game.json")) {
+        Ok(bytes) => Some(serde_json::from_slice(&bytes).ok()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(None),
+    }
 }
 
 /// The game with this slug or title, or else the first whose title contains the name.
@@ -226,10 +275,7 @@ pub fn find_by_name(games: &[GameEntry], name: &str) -> Option<usize> {
 
 /// Loads a single Mr. Ripper game folder (with `game.json`, or fallback detection).
 pub fn load_game_dir(dir: &Path) -> Option<GameEntry> {
-    let manifest_path = dir.join("game.json");
-    let manifest = if manifest_path.is_file() {
-        let bytes = std::fs::read(&manifest_path).ok()?;
-        let mut m: GameManifest = serde_json::from_slice(&bytes).ok()?;
+    let manifest = if let Some(Some(mut m)) = read_manifest(dir) {
         if m.title.trim().is_empty() {
             m.title = folder_title(dir);
         }
@@ -298,15 +344,15 @@ pub fn load_game_dir(dir: &Path) -> Option<GameEntry> {
     let bad_sectors = Some(dir.join("bad-sectors.txt"))
         .filter(|list| cfg!(target_os = "linux") && copy_protected && iso_path.is_some() && list.is_file());
     let copy_protected = copy_protected && bad_sectors.is_none();
-    let size_bytes = folder_size(dir, 0);
 
     Some(GameEntry {
         dir: dir.to_path_buf(),
+        root: PathBuf::new(),
         manifest,
-        icon_path,
+        icon: icon_path.and_then(|p| load_icon_image(&p)).map(Arc::new),
         iso_path,
         has_disc_dir,
-        size_bytes,
+        size_bytes: 0,
         wine_prefix,
         installed_exe,
         installed_args,
@@ -561,6 +607,38 @@ mod tests {
             assert_eq!(load_game_dir(&dir).unwrap().manifest.installer.as_deref(), Some("Setup.exe"));
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn says_what_is_wrong_with_a_rip() {
+        let good = r#"{"title":"Good","platform":"WindowsPc","volume_label":"SET_CD1","installer":"Setup.exe"}"#;
+        let dir = game_folder("problems", &[
+            ("Good/game.json", good),
+            ("Good/disc/Setup.exe", ""),
+            ("Cut/game.json", &good.replace("Good", "Cut")),
+            ("Cut/disc/readme.txt", ""),
+            ("Damaged/game.json", "{\"title\": \"Dam"),
+            ("Damaged/play.sh", ""),
+            ("Damaged/disc/Setup.exe", ""),
+            ("Hopeless/game.json", ""),
+            ("Empty/game.json", r#"{"title":"Empty","platform":"WindowsPc"}"#),
+            ("Holiday photos/a.jpg", ""),
+        ]);
+        std::fs::write(dir.join("Second.iso"), crate::iso::tests::sample("SET_CD2")).unwrap();
+        let mut found = scan_folder(&dir);
+        let mut names: Vec<_> = found.games.iter().map(|g| g.title().to_owned()).collect();
+        names.sort();
+        assert_eq!(names, ["Cut", "Damaged", "Empty", "Good"]);
+        found.problems.sort();
+        let about = |name: &str, word: &str| found.problems.iter().any(|p| p.starts_with(name) && p.contains(word));
+        assert!(about("Cut", "missing Setup.exe") && about("Damaged", "guess") && about("Hopeless", "cannot be used"));
+        assert!(about("Empty", "neither") && found.problems.len() == 4, "{:?}", found.problems);
+        assign_discs(&mut found.games, &found.loose);
+        assert!(found.games.iter().all(|g| g.more_discs.len() == usize::from(g.manifest.volume_label == "SET_CD1")));
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let offline = scan_folder(&dir);
+        assert!(offline.games.is_empty() && offline.problems[0].contains("network drive"));
     }
 
     #[test]

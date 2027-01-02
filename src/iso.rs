@@ -8,6 +8,7 @@ const SECTOR: u64 = 2048;
 pub struct Iso {
     file: File,
     size: u64,
+    sectors: u64,
     pub label: String,
     joliet: bool,
     root: Entry,
@@ -40,9 +41,10 @@ impl Iso {
         }
         let plain = plain.ok_or_else(|| format!("{} is not a disc image Mr. Player can read.", path.display()))?;
         let label = String::from_utf8_lossy(&plain[40..72]).trim_matches(['\0', ' ']).to_owned();
+        let sectors = u64::from(u32::from_le_bytes([plain[80], plain[81], plain[82], plain[83]]));
         let joliet = long.is_some();
         let root = entry(&long.unwrap_or(plain)[156..190], joliet).ok_or("The disc image has no folder list.")?;
-        Ok(Self { file, size, label, joliet, root })
+        Ok(Self { file, size, sectors, label, joliet, root })
     }
 
     fn list(&mut self, folder: &Entry) -> Result<Vec<Entry>, String> {
@@ -59,6 +61,11 @@ impl Iso {
             }
         }
         Ok(out)
+    }
+
+    /// Whether the file is as long as the disc says it is.
+    pub fn is_whole(&self) -> bool {
+        self.sectors * SECTOR <= self.size
     }
 
     /// The contents of a small file in the top folder.
@@ -179,6 +186,7 @@ pub(crate) mod tests {
         head[1..6].copy_from_slice(b"CD001");
         head[40..72].fill(b' ');
         head[40..40 + label.len()].copy_from_slice(label.as_bytes());
+        head[80..84].copy_from_slice(&24u32.to_le_bytes());
         head[156..190].copy_from_slice(&record(&[0], true, 20, 2048)[..34]);
         put(16, &head);
         put(17, b"\xffCD001");
@@ -203,6 +211,7 @@ pub(crate) mod tests {
         std::fs::write(&path, sample("GAME_CD2")).unwrap();
         let mut iso = Iso::open(&path).unwrap();
         assert_eq!(iso.label, "GAME_CD2");
+        assert!(iso.is_whole());
         assert_eq!(iso.start_program().as_deref(), Some("setup.exe"));
         iso.unpack(&dir.join("out")).unwrap();
         assert_eq!(std::fs::read(dir.join("out/MAPS/A.UNR")).unwrap(), b"map");
@@ -210,6 +219,7 @@ pub(crate) mod tests {
 
         // Cut off in the last file, and not a disc at all.
         std::fs::write(&path, &sample("GAME_CD2")[..23 * 2048]).unwrap();
+        assert!(!Iso::open(&path).unwrap().is_whole());
         assert!(Iso::open(&path).unwrap().unpack(&dir.join("out")).unwrap_err().contains("incomplete"));
         std::fs::write(&path, b"no").unwrap();
         assert!(Iso::open(&path).is_err());

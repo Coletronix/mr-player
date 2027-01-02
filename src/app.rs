@@ -13,6 +13,7 @@ use crate::{Args, demo};
 use eframe::egui::{self, Rect, Ui, UiBuilder, pos2, vec2};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Place {
@@ -33,6 +34,20 @@ pub struct Toast {
     pub level: ToastLevel,
     pub text: String,
     pub until: f64,
+}
+
+/// A search through the library folders that is still going on.
+struct Scan {
+    news: mpsc::Receiver<News>,
+    waiting_for: Vec<PathBuf>,
+    started: std::time::Instant,
+    /// Say how many games there are when it is done.
+    announce: bool,
+}
+
+enum News {
+    Found(PathBuf, library::Found),
+    Size(PathBuf, u64),
 }
 
 pub struct App {
@@ -56,7 +71,7 @@ pub struct App {
     pub lightbox: Option<PathBuf>,
     pub toasts: Vec<Toast>,
     pub demo_mode: bool,
-    icon_textures: HashMap<PathBuf, Option<egui::TextureHandle>>,
+    icon_textures: HashMap<PathBuf, egui::TextureHandle>,
     pub shot_textures: HashMap<PathBuf, Option<egui::TextureHandle>>,
     now: f64,
     shot: Option<PathBuf>,
@@ -64,6 +79,14 @@ pub struct App {
     shot_sent: bool,
     /// Name of a game to start once the window is open.
     play_first: Option<String>,
+    /// Name of a game to show once it has been found.
+    select_first: Option<String>,
+    /// Show the game itself if the library turns out to hold just one.
+    open_only_game: bool,
+    scan: Option<Scan>,
+    loose: Vec<(PathBuf, String)>,
+    /// What is wrong in each library folder.
+    pub problems: Vec<(PathBuf, String)>,
     applied: Option<theme::Tokens>,
 }
 
@@ -83,11 +106,7 @@ impl App {
                 settings.defaults.output_height = h;
             }
 
-        let games = if args.demo {
-            demo::fill(&mut settings)
-        } else {
-            library::scan_library(&settings)
-        };
+        let games = if args.demo { demo::fill(&mut settings) } else { Vec::new() };
 
         let mut looks = if args.demo { Looks::default() } else { Looks::load() };
         let saved_looks = looks.clone();
@@ -100,26 +119,14 @@ impl App {
             looks.follow_mr_ripper = false;
         }
 
-        let selected = if let Some(ref want) = args.game {
-            library::find_by_name(&games, want)
-                .or_else(|| (!games.is_empty()).then_some(0))
-        } else if !games.is_empty() {
-            Some(0)
-        } else {
-            None
-        };
+        let wanted = args.game.as_deref().and_then(|name| library::find_by_name(&games, name));
+        let selected = wanted.or_else(|| (!games.is_empty()).then_some(0));
 
         let place = match args.view.as_deref() {
             Some("library") => Place::Library,
             Some("settings") => Place::Settings,
             Some("game") => Place::Game,
-            _ => {
-                if games.len() == 1 {
-                    Place::Game
-                } else {
-                    Place::Library
-                }
-            }
+            _ => Place::Library,
         };
 
         let game_tab = match args.tab.as_deref() {
@@ -129,7 +136,7 @@ impl App {
             _ => pages::game::GameTab::Display,
         };
 
-        Self {
+        let mut app = Self {
             settings,
             looks,
             saved_looks,
@@ -155,9 +162,18 @@ impl App {
             shot: args.shot,
             shot_after: args.shot_after,
             shot_sent: false,
-            play_first: args.game.filter(|_| args.play),
+            play_first: args.game.clone().filter(|_| args.play),
+            select_first: args.game,
+            open_only_game: args.view.is_none(),
+            scan: None,
+            loose: Vec::new(),
+            problems: Vec::new(),
             applied: None,
+        };
+        if !app.demo_mode {
+            app.start_scan(&cc.egui_ctx);
         }
+        app
     }
 
     pub fn select_game(&mut self, idx: usize) {
@@ -167,30 +183,133 @@ impl App {
         }
     }
 
-    pub fn rescan(&mut self) {
+    pub fn rescan(&mut self, ctx: &egui::Context) {
         if self.demo_mode {
             self.toast(ToastLevel::Info, "Running in demo mode");
             return;
         }
-        let prev_slug = self.selected.and_then(|i| self.games.get(i)).map(|g| g.slug().to_owned());
-        self.games = library::scan_library(&self.settings);
-        self.icon_textures.clear();
-        self.selected = prev_slug
-            .and_then(|s| self.games.iter().position(|g| g.slug() == s))
-            .or_else(|| (!self.games.is_empty()).then_some(0));
-        self.toast(
-            ToastLevel::Info,
-            format!("Found {} game{}", self.games.len(), if self.games.len() == 1 { "" } else { "s" }),
-        );
+        self.start_scan(ctx);
+        if let Some(scan) = &mut self.scan {
+            scan.announce = true;
+        }
     }
 
-    pub fn pick_extra_folder(&mut self) {
+    /// Searches every library folder on a thread of its own: one on a network drive can be slow or
+    /// never answer, which must hold up neither the window nor the other folders.
+    fn start_scan(&mut self, ctx: &egui::Context) {
+        let roots = self.settings.library_dirs();
+        self.games.retain(|g| roots.contains(&g.root));
+        self.problems.retain(|(root, _)| roots.contains(root));
+        self.loose.retain(|(iso, _)| roots.iter().any(|root| iso.parent() == Some(root)));
+        self.keep_selection(None);
+        let (send, news) = mpsc::channel();
+        for root in roots.clone() {
+            let (send, ctx) = (send.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let tell = |news| {
+                    let heard = send.send(news).is_ok();
+                    ctx.request_repaint();
+                    heard
+                };
+                let found = library::scan_folder(&root);
+                let dirs: Vec<PathBuf> = found.games.iter().map(|g| g.dir.clone()).collect();
+                if tell(News::Found(root, found)) {
+                    for dir in dirs {
+                        let size = library::folder_size(&dir, 0);
+                        tell(News::Size(dir, size));
+                    }
+                }
+            });
+        }
+        self.scan = Some(Scan { news, waiting_for: roots, started: std::time::Instant::now(), announce: false });
+    }
+
+    /// Library folders that have not answered yet, and for how many seconds.
+    pub fn scanning(&self) -> Option<(&[PathBuf], u64)> {
+        let scan = self.scan.as_ref().filter(|s| !s.waiting_for.is_empty())?;
+        Some((&scan.waiting_for, scan.started.elapsed().as_secs()))
+    }
+
+    /// Keeps the selected game selected after the list has changed.
+    fn keep_selection(&mut self, slug: Option<String>) {
+        self.selected = slug
+            .and_then(|s| self.games.iter().position(|g| g.slug() == s))
+            .or(self.selected.filter(|&i| i < self.games.len()))
+            .or_else(|| (!self.games.is_empty()).then_some(0));
+    }
+
+    fn poll_scan(&mut self, ctx: &egui::Context) {
+        let Some(mut scan) = self.scan.take() else { return };
+        while let Ok(news) = scan.news.try_recv() {
+            match news {
+                News::Size(dir, size) => {
+                    if let Some(game) = self.games.iter_mut().find(|g| g.dir == dir) {
+                        game.size_bytes = size;
+                    }
+                }
+                News::Found(root, mut found) => {
+                    let slug = self.selected.and_then(|i| self.games.get(i)).map(|g| g.slug().to_owned());
+                    for game in &mut found.games {
+                        let old = self.games.iter().find(|g| g.dir == game.dir);
+                        game.size_bytes = old.map_or(0, |g| g.size_bytes);
+                        game.root.clone_from(&root);
+                    }
+                    self.games.retain(|g| g.root != root);
+                    // A folder can be reached through two library folders.
+                    found.games.retain(|new| self.games.iter().all(|g| g.dir != new.dir));
+                    self.games.append(&mut found.games);
+                    self.games.sort_by_key(|g| g.title().to_lowercase());
+                    self.loose.retain(|(iso, _)| iso.parent() != Some(&root));
+                    self.loose.append(&mut found.loose);
+                    library::assign_discs(&mut self.games, &self.loose);
+                    self.problems.retain(|(folder, _)| *folder != root);
+                    self.problems.extend(found.problems.into_iter().map(|text| (root.clone(), text)));
+                    self.icon_textures.clear();
+                    self.keep_selection(slug);
+                    scan.waiting_for.retain(|folder| *folder != root);
+                    if scan.waiting_for.is_empty() {
+                        let count = self.games.len();
+                        if scan.announce {
+                            self.toast(ToastLevel::Info, format!("Found {count} game{}", if count == 1 { "" } else { "s" }));
+                        }
+                        if std::mem::take(&mut self.open_only_game) && count == 1 && self.place == Place::Library {
+                            self.place = Place::Game;
+                        }
+                    }
+                }
+            }
+        }
+        if !scan.waiting_for.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
+        self.scan = Some(scan);
+        if let Some(idx) = self.select_first.as_deref().and_then(|name| library::find_by_name(&self.games, name)) {
+            self.selected = Some(idx);
+            self.select_first = None;
+        }
+        self.start_first(ctx);
+    }
+
+    /// Starts the game named on the command line as soon as it has been found.
+    fn start_first(&mut self, ctx: &egui::Context) {
+        let Some(name) = self.play_first.take() else { return };
+        if let Some(idx) = library::find_by_name(&self.games, &name) {
+            self.selected = Some(idx);
+            self.launch_selected(LaunchMode::Play, ctx.clone());
+        } else if self.scanning().is_some() {
+            self.play_first = Some(name);
+        } else {
+            self.toast(ToastLevel::Error, format!("No game called \"{name}\" was found"));
+        }
+    }
+
+    pub fn pick_extra_folder(&mut self, ctx: &egui::Context) {
         if let Some(folder) = rfd::FileDialog::new().set_title("Choose a games folder").pick_folder() {
             if !self.settings.extra_dirs.contains(&folder) {
                 self.settings.extra_dirs.push(folder);
                 self.settings.save();
             }
-            self.rescan();
+            self.rescan(ctx);
         }
     }
 
@@ -277,18 +396,12 @@ impl App {
     }
 
     pub fn game_icon_texture(&mut self, ctx: &egui::Context, idx: usize) -> Option<egui::TextureHandle> {
-        let path = self.games.get(idx)?.icon_path.clone()?;
-        if !self.icon_textures.contains_key(&path) {
-            let tex = library::load_icon_image(&path).map(|img| {
-                ctx.load_texture(
-                    format!("icon:{}", path.display()),
-                    img,
-                    egui::TextureOptions::LINEAR,
-                )
-            });
-            self.icon_textures.insert(path.clone(), tex);
-        }
-        self.icon_textures.get(&path).and_then(|o| o.clone())
+        let game = self.games.get(idx)?;
+        let (dir, icon) = (game.dir.clone(), game.icon.clone()?);
+        let texture = self.icon_textures.entry(dir).or_insert_with_key(|dir| {
+            ctx.load_texture(format!("icon:{}", dir.display()), (*icon).clone(), egui::TextureOptions::LINEAR)
+        });
+        Some(texture.clone())
     }
 
     pub fn screenshot_texture(&mut self, ctx: &egui::Context, path: &Path) -> Option<egui::TextureHandle> {
@@ -324,6 +437,8 @@ impl App {
                 let dir = self.games[pos].dir.clone();
                 if let Some(mut refreshed) = library::load_game_dir(&dir) {
                     refreshed.more_discs = std::mem::take(&mut self.games[pos].more_discs);
+                    refreshed.size_bytes = self.games[pos].size_bytes;
+                    refreshed.root.clone_from(&self.games[pos].root);
                     self.games[pos] = refreshed;
                 }
                 if session.then_play && exit.is_some() && !self.games[pos].copy_protected {
@@ -448,15 +563,7 @@ impl eframe::App for App {
         self.now = ctx.input(|i| i.time);
         self.apply_looks(&ctx);
         self.poll_running(&ui.ctx().clone());
-        if let Some(name) = self.play_first.take() {
-            match library::find_by_name(&self.games, &name) {
-                Some(idx) => {
-                    self.selected = Some(idx);
-                    self.launch_selected(LaunchMode::Play, ctx.clone());
-                }
-                None => self.toast(ToastLevel::Error, format!("No game called \"{name}\" was found")),
-            }
-        }
+        self.poll_scan(&ctx);
 
         // Support dropping game folders onto the window
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -474,7 +581,7 @@ impl eframe::App for App {
                 }
             }
             self.settings.save();
-            self.rescan();
+            self.rescan(&ctx);
         }
 
         let full = ui.max_rect();

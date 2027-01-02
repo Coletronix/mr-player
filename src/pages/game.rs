@@ -97,7 +97,7 @@ fn header(app: &mut App, ui: &mut Ui, idx: usize) {
             ui.spacing_mut().item_spacing.y = 6.0;
             ui.horizontal(|ui| {
                 chip(ui, platform.label(), t().accent_ink);
-                ui.label(egui::RichText::new(format!("{}  ·  {}", bytes(size), playtime(meta.playtime_secs))).size(12.5).color(t().dim));
+                ui.label(egui::RichText::new(if size > 0 { format!("{}  ·  {}", bytes(size), playtime(meta.playtime_secs)) } else { playtime(meta.playtime_secs) }).size(12.5).color(t().dim));
                 if let Some(ts) = meta.last_played_unix {
                     ui.label(egui::RichText::new(format!("·  Last played {}", saves::format_timestamp(ts))).size(12.0).color(t().dim));
                 }

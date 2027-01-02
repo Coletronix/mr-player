@@ -1499,7 +1499,8 @@ mod tests {
                 iso_file: "Metroid Prime.iso".into(),
                 ..Default::default()
             },
-            icon_path: None,
+            icon: None,
+            root: PathBuf::new(),
             iso_path: Some(PathBuf::from("/tmp/metroid/Metroid Prime.iso")),
             has_disc_dir: false,
             size_bytes: 1000,
@@ -1544,7 +1545,8 @@ mod tests {
                 win_compat: "win98".into(),
                 ..Default::default()
             },
-            icon_path: None,
+            icon: None,
+            root: PathBuf::new(),
             iso_path: None,
             has_disc_dir: true,
             size_bytes: 100,

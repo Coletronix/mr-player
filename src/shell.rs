@@ -155,7 +155,7 @@ fn game_list(app: &mut App, ui: &mut Ui) {
         label(ui, "Games");
         ui.horizontal(|ui| {
             ui.add_space(10.0);
-            kit::dim(ui, "No ripped games found yet");
+            kit::dim(ui, if app.scanning().is_some() { "Looking for games…" } else { "No ripped games found yet" });
         });
     } else {
         if !fav_indices.is_empty() {
@@ -183,7 +183,7 @@ fn game_list(app: &mut App, ui: &mut Ui) {
         badge: None,
     };
     if item(ui, "add folder", &add).clicked() {
-        app.pick_extra_folder();
+        app.pick_extra_folder(ui.ctx());
     }
     let refresh = Item {
         icon: icons::REFRESH,
@@ -195,7 +195,7 @@ fn game_list(app: &mut App, ui: &mut Ui) {
         badge: None,
     };
     if item(ui, "rescan", &refresh).clicked() {
-        app.rescan();
+        app.rescan(ui.ctx());
     }
 }
 
