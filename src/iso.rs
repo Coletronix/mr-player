@@ -89,6 +89,7 @@ impl Iso {
     }
 
     /// Copies everything on the disc into `dest`.
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn unpack(&mut self, dest: &Path) -> Result<(), String> {
         let mut waiting = vec![(self.root.clone(), dest.to_path_buf(), 0)];
         while let Some((folder, path, depth)) = waiting.pop() {
@@ -133,7 +134,7 @@ fn entry(record: &[u8], joliet: bool) -> Option<Entry> {
     let name = if raw.len() == 1 && raw[0] < 2 {
         String::new()
     } else if joliet {
-        let units: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        let units: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c)).collect();
         String::from_utf16_lossy(&units)
     } else {
         String::from_utf8_lossy(raw).into_owned()
@@ -154,6 +155,7 @@ pub fn disc_of_same_set(label: &str, other: &str) -> Option<u32> {
 }
 
 /// Where a disc of this label gets unpacked below `root`.
+#[cfg_attr(windows, allow(dead_code))]
 pub fn unpack_dir(root: &Path, label: &str) -> PathBuf {
     root.join("discs").join(crate::library::slugify(label))
 }
