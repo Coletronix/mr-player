@@ -314,7 +314,7 @@ pub fn wait_installed(wine: &Path, prefix: &Path) {
     }
 }
 
-/// Command lines of the Windows programs running in this prefix.
+/// Command lines of everything that runs in this prefix, except Wine's own server.
 fn running_programs(prefix: &Path) -> Vec<String> {
     use std::os::unix::ffi::OsStrExt;
     let setting = [b"WINEPREFIX=", prefix.as_os_str().as_bytes()].concat();
@@ -327,7 +327,7 @@ fn running_programs(prefix: &Path) -> Vec<String> {
         })
         .filter_map(|process| std::fs::read(process.path().join("cmdline")).ok())
         .map(|line| String::from_utf8_lossy(&line).replace('\0', " ").trim().to_owned())
-        .filter(|line| line.to_ascii_lowercase().contains(".exe"))
+        .filter(|line| !line.is_empty() && !line.split(' ').next().is_some_and(|program| program.ends_with("wineserver")))
         .collect()
 }
 
@@ -337,7 +337,8 @@ fn only_folder_windows(programs: &[String]) -> bool {
     let mut folder_open = false;
     for line in programs {
         let line = line.to_ascii_lowercase();
-        let Some((path, args)) = line.split_once(".exe") else { continue };
+        // InstallShield's second stage is called `_INS5576._MP`, and others end in .tmp.
+        let Some((path, args)) = line.split_once(".exe") else { return false };
         let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
         if name == "explorer" {
             folder_open |= !args.contains("/desktop");
@@ -622,6 +623,31 @@ mod tests {
         assert!(only_folder_windows(&list(&[services[0], services[1], window])));
         let second_stage = r"C:\users\me\Temp\_INS5576._MP.exe";
         assert!(!only_folder_windows(&list(&[services[0], window, second_stage])));
+        // As /proc shows it when the first stage starts it by its name alone.
+        assert!(!only_folder_windows(&list(&[services[0], window, "_INS5576._MP -f0x9"])));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn programs_without_exe_in_their_name_are_seen() {
+        use std::os::unix::process::CommandExt;
+        let prefix = temp_prefix("running");
+        let start = |name: &str| Command::new("sleep").arg0(name).arg("30").env("WINEPREFIX", &prefix).spawn().unwrap();
+        let mut children = [start("_INS5576._MP"), start("/usr/bin/wineserver")];
+        let mut found = Vec::new();
+        for _ in 0..100 {
+            found = running_programs(&prefix);
+            if found == ["_INS5576._MP 30"] {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        children.iter_mut().for_each(|child| {
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+        assert_eq!(found, ["_INS5576._MP 30"]);
+        let _ = std::fs::remove_dir_all(prefix);
     }
 
     #[test]
