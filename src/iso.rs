@@ -80,7 +80,7 @@ impl Iso {
         let text = self.read("autorun.inf").map(|t| String::from_utf8_lossy(&t).into_owned()).unwrap_or_default();
         let open = text.lines().find_map(|line| {
             let (key, value) = line.split_once('=')?;
-            key.trim().eq_ignore_ascii_case("open").then(|| value.trim().trim_matches('"').to_owned())
+            key.trim().eq_ignore_ascii_case("open").then(|| without_arguments(value).to_owned())
         });
         open.filter(|o| !o.is_empty()).or_else(|| {
             let root = self.root.clone();
@@ -141,6 +141,17 @@ fn entry(record: &[u8], joliet: bool) -> Option<Entry> {
     };
     let name = name.split(';').next().unwrap_or_default().trim_end_matches('.').to_owned();
     Some(Entry { name, folder: record.get(25)? & 2 != 0, sector: number(2)?, size: number(10)? })
+}
+
+/// The program in a command line such as `"My Setup.exe" /auto`.
+fn without_arguments(line: &str) -> &str {
+    let line = line.trim();
+    if let Some(rest) = line.strip_prefix('"') {
+        return rest.split('"').next().unwrap_or(rest);
+    }
+    let lower = line.to_ascii_lowercase();
+    let end = lower.match_indices(".exe").map(|(at, _)| at + 4).find(|end| lower[*end..].chars().next().is_none_or(char::is_whitespace));
+    &line[..end.unwrap_or(line.len())]
 }
 
 /// The disc's number, if both labels name discs of one set: `UT_GOTY_CD1` and `UT_GOTY_CD2`.
@@ -226,6 +237,19 @@ pub(crate) mod tests {
         std::fs::write(&path, b"no").unwrap();
         assert!(Iso::open(&path).is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_start_program_comes_without_its_arguments() {
+        for (line, program) in [
+            ("setup.exe /autorun", "setup.exe"),
+            (" \"My Setup.exe\" -x", "My Setup.exe"),
+            ("Start Me.EXE", "Start Me.EXE"),
+            ("a.exe.d\\b.exe c.exe", "a.exe.d\\b.exe"),
+            ("setup", "setup"),
+        ] {
+            assert_eq!(without_arguments(line), program);
+        }
     }
 
     #[test]
