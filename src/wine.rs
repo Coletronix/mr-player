@@ -31,8 +31,13 @@ pub fn new_prefix_path(game_dir: &Path, slug: &str) -> PathBuf {
     if portable {
         game_dir.join(".wine-prefix")
     } else {
-        mr_ripper_data_dir().join("games").join(slug).join("prefix")
+        shared_prefix_path(slug)
     }
+}
+
+/// The prefix of a game whose own folder cannot hold one.
+pub fn shared_prefix_path(slug: &str) -> PathBuf {
+    mr_ripper_data_dir().join("games").join(slug).join("prefix")
 }
 
 /// The folder that holds `mrr_launch_rel.txt`, shared with Mr. Ripper's `play.sh`.

@@ -1,18 +1,22 @@
 # Mr. Player
 
-A game launcher for games ripped with **Mr. Ripper**, built in Rust with the same `egui` interface, themes, typography, and design language. Runs natively on **Windows 11** and **Linux**.
+A modern showcase game launcher for raw `.iso` disc images and **Mr. Ripper** game libraries, built natively in Rust with `egui`. Runs on **Windows 11** and **Linux**.
 
 ## Features
 
-- **Automatic Mr. Ripper integration**: Reads Mr. Ripper's `settings.json` (`games_dir`) and `window.json` (theme, accent, and zoom) automatically on both Windows 11 and Linux, plus supports extra game folders and drag-and-drop.
-- **Emulator-style upscaling & display controls**:
-  - **Windows 11:** Native ISO mounting via Mr. Ripper's `Play.ps1`, Windows compatibility shims (`WIN98`, `WINXPSP3`, `WIN7RTM`, `HIGHDPIAWARE`), automatic **dgVoodoo 2** configuration for forced 1080p/1440p/4K resolution, MSAA, anisotropic filtering, and VSync on classic DirectX 1–9 games, plus **Magpie** detection.
-  - **Linux:** **Gamescope** integration with AMD FSR 1.0, NVIDIA NIS, Integer, Nearest, and Linear scaling + FSR sharpness control, **vkBasalt** shaders, **MangoHud** FPS/frametime overlay, Feral GameMode, and direct Wine prefix launching with automatic CD-ROM drive symlinks.
-  - **DOS & Consoles (Windows 11 & Linux):** Auto-detects DOSBox-Staging/DOSBox-X/DOSBox (with CRT shaders, aspect correction, and CPU cycles), DuckStation, PCSX2, PPSSPP, Dolphin (with CLI EFB upscaling, MSAA, AF, and widescreen hack), and RetroArch.
-- **Save snapshots, screenshots & playtime tracking**:
-  - Take labeled save snapshots of any game and restore them anytime (with an automatic safety backup before restoring).
-  - Built-in screenshot capture (native Windows 11 `.NET` screen capture or Linux screenshot tools) and thumbnail gallery with lightbox viewer.
-  - Automatic session playtime tracking, last-played timestamps, and favorites.
+- **Direct Raw `.iso` Support (No Bundle Required):**
+  - Drop raw `.iso` (or `.chd`, `.cue`, `.rvz`, `.gcm`, `.wbfs`, `.cso`) disc images anywhere on the window, click **Add raw ISO…**, or scan folders containing loose disc images—no `game.json`, `Play.ps1`, or extracted `disc/` folder needed.
+  - Pure-Rust ISO9660 & console disc inspector reads the volume label, platform, `autorun.inf`, installer/executable candidates, SafeDisc copy-protection markers, and embedded `.ico` disc icon directly out of the raw `.iso`.
+  - Still automatically integrates with **Mr. Ripper** (`settings.json` library path and optional `window.json` theme/accent/zoom sync).
+- **Built-In Virtual CD-ROM & Optional VM Runtimes:**
+  - **Windows 11 Virtual CD Runner, SafeDisc Shim & User-Mode dgVoodoo 2:** Mounts raw `.iso` files natively inside Mr. Player, tracks the full process tree (including InstallShield installers and autorun launcher stubs) so the virtual CD never unmounts prematurely, auto-discovers newly installed executables, runs classic **SafeDisc** discs in user mode without admin privileges or `secdrv.sys` when paired with `bad-sectors.txt`, applies/removes **dgVoodoo 2** DLLs (including automatic user-mode DLL redirection for read-only `Program Files (x86)` installs with no admin required), clears stale Windows compatibility shims, and arms **Magpie** fullscreen fallback when dgVoodoo 2 is inactive.
+  - **Optional Per-Game VM / Retro PC Runtimes:** Switch stubborn Win98/XP or SafeDisc (`secdrv.sys`) discs to **VirtualBox VM** (auto-detects your VMs and attaches/ejects the raw `.iso` automatically), **DOSBox-X** (DOS or Win95/98 HDD images), **86Box**, or **QEMU**.
+  - **Linux:** **Gamescope** (AMD FSR 1.0, NVIDIA NIS, Integer, Nearest, Linear + sharpness), **vkBasalt** shaders, **MangoHud** overlay, Feral GameMode, Wine prefix management, and SafeDisc virtual CD support.
+  - **DOS & Consoles:** Auto-detects DOSBox-Staging/DOSBox-X/DOSBox, DuckStation, PCSX2, PPSSPP, Dolphin (with EFB upscaling, MSAA, AF, and widescreen hack), and RetroArch.
+- **Showcase Launcher UI & Session Tools:**
+  - **Home Hub** with Spotlight "Jump Back In" hero, library stats, Recently Played & Favorites shelves, and platform quick-filters.
+  - **Library** with 2:3 collector poster cards, Grid/List toggle, live search, platform counts, sorting, and `Ctrl+K` / `/` floating Quick Launcher Command Palette.
+  - **Game Showcase** with atmospheric hero banners, custom cover & hero artwork manager (plus 1-click "Set as Hero Banner" from any screenshot), **Game Notes**, **Save Snapshots**, screenshot gallery with lightbox, a safe slide-over **Configure Drawer**, and a persistent **Now-Playing** live dock.
 
 ## Running on Windows 11
 
@@ -29,15 +33,16 @@ cargo build --release
 .\target\release\mr-player.exe
 ```
 
-Optional Windows 11 enhancements (auto-detected in **Settings → Tools**):
-- **dgVoodoo 2** — extract to `C:\dgVoodoo2` for forced HD resolution, MSAA, and 16x AF on classic DirectX 1–9 games.
-- **Magpie** (`winget install Blinue.Magpie`) — window-level FSR/NIS/integer/CRT upscaling.
-- **DOSBox-Staging** (`winget install DOSBox-Staging.DOSBox-Staging`), **Dolphin**, **PPSSPP**, **PCSX2**, **DuckStation**, **RetroArch**.
+Optional Windows 11 enhancements (auto-detected in **Settings → Runtimes & Tools**):
+- **dgVoodoo 2** — extract to `C:\dgVoodoo2` or `%LOCALAPPDATA%\Programs\dgVoodoo2` for forced HD resolution, MSAA, 16x AF, and 1999 VRAM clamping on classic DirectX 1–9 games (works automatically even for games installed in read-only `Program Files (x86)` folders).
+- **Magpie** (`winget install Blinue.Magpie`) — automatic window-level FSR/NIS/integer/CRT fullscreen upscaling.
+- **VirtualBox** (`winget install Oracle.VirtualBox`), **DOSBox-X** (`winget install joncampbell123.DOSBox-X`), **86Box** (`winget install 86Box.86Box`), **QEMU** — optional VM runtimes for Win98/XP & SafeDisc discs.
+- **DOSBox-Staging**, **Dolphin**, **PPSSPP**, **PCSX2**, **DuckStation**, **RetroArch**.
 
 ## Running on Linux
 
 ```bash
-cargo run --release                  # launch with your Mr. Ripper library
+cargo run --release                  # launch with your library
 cargo run --release -- --demo        # preview the UI with sample games
 cargo test
 ```
@@ -55,12 +60,12 @@ sudo apt install wine winetricks gamescope mangohud vkbasalt gamemode dosbox-sta
 Put the image of a second or later disc next to the game folders. If its volume label differs from the game's only in the
 number (`UT_GOTY_CD1`, `UT_GOTY_CD2`), the game's **⋯** menu offers **Install from disc 2**.
 
-## SafeDisc games on Linux
+## SafeDisc games (Windows 11 & Linux)
 
 SafeDisc checks for errors pressed into the original disc, which an ISO cannot hold. If the game folder has a
-`bad-sectors.txt` listing them (`first last` sector per line), Mr. Player shows the ISO to Wine as a CD drive with those
-errors and the game's own check can pass. The first launch downloads
-[SafeDiscShim](https://github.com/RibShark/SafeDiscShim) (GPL-3.0) in place of SafeDisc's Windows driver; this needs `curl`.
+`bad-sectors.txt` listing them (`first last` sector per line):
+- **On Windows 11:** Mr. Player uses its built-in user-mode SafeDisc + virtual CD bad-sector shim (`mrplayer_cd32.dll`) to satisfy the disc check directly against your ISO with no administrator privileges or `secdrv.sys` kernel driver required.
+- **On Linux:** Mr. Player preloads `libmrplayer_cd.so` so Wine sees the ISO as a CD drive with those bad sectors and downloads [SafeDiscShim](https://github.com/RibShark/SafeDiscShim) (GPL-3.0) on first launch (needs `curl`).
 
 ## Trying real games without touching your own setup
 
