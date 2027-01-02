@@ -1620,7 +1620,12 @@ fn generate_dgvoodoo_conf(profile: &LaunchProfile) -> String {
          DisableAltEnterToToggleScreenMode = false\r\n\
          Bilinear2DOperations = {bilinear}\r\n\
          ForceVerticalSync = {vsync}\r\n\
-         dgVoodooWatermark = false\r\n",
+         FastVideoMemoryAccess = true\r\n\
+         dgVoodooWatermark = false\r\n\
+         \r\n\
+         [DirectXExt]\r\n\
+         DefaultEnumeratedResolutions = classics\r\n\
+         EnumeratedResolutionBitdepths = 16, 32\r\n",
         profile.fps_limit
     )
 }

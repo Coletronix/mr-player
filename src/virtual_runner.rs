@@ -406,46 +406,60 @@ fn run_and_track(
     let exe_dir = exe.parent().unwrap_or_else(|| Path::new("."));
 
     // Apply or clean up dgVoodoo 2 wrapper DLLs when launching the game.
-    let dgvoodoo_active = if is_game_play {
+    let dgvoodoo_state = if is_game_play {
         sync_compat_registry(exe, spec.compat_layer.as_deref(), logs);
         sync_dgvoodoo_for_exe(exe_dir, spec, logs)
     } else {
-        false
+        DgVoodooState::Inactive
     };
 
     let use_safedisc_shim = is_game_play
         && (spec.safedisc_on_disc || is_safedisc_exe(exe))
         && spec.iso_path.is_some();
+    let dgvoodoo_redirect = match &dgvoodoo_state {
+        DgVoodooState::RedirectDir(dir) if is_pe32_exe(exe) => Some(dir.clone()),
+        _ => None,
+    };
+    let dgvoodoo_active = matches!(dgvoodoo_state, DgVoodooState::LocalDir) || dgvoodoo_redirect.is_some();
+    let use_wrapper = use_safedisc_shim || dgvoodoo_redirect.is_some();
 
-    let mut cmd = if use_safedisc_shim {
+    let mut cmd = if use_wrapper {
         match ensure_safedisc_shim_files() {
             Ok((runner_exe, shim_dll)) => {
+                let reason = match (use_safedisc_shim, dgvoodoo_redirect.is_some()) {
+                    (true, true) => "SafeDisc + Virtual CD + user-mode dgVoodoo 2 shim (no admin required)",
+                    (true, false) => "SafeDisc + Virtual CD shim (no admin required)",
+                    (false, true) => "user-mode dgVoodoo 2 shim for read-only game folder (no admin required)",
+                    (false, false) => unreachable!(),
+                };
                 push_log(
                     logs,
                     LogKind::Info,
-                    format!(
-                        "Launching {} via built-in SafeDisc + Virtual CD shim (no admin required)",
-                        exe.display()
-                    ),
+                    format!("Launching {} via built-in {reason}", exe.display()),
                 );
                 let mut c = Command::new(&runner_exe);
                 c.arg(&shim_dll).arg(exe).args(extra_args);
-                if let Some(iso) = &spec.iso_path {
-                    c.env("MRPLAYER_CD_IMAGE", iso);
-                }
-                if let Some(bad) = &spec.bad_sectors {
-                    c.env("MRPLAYER_CD_BAD_SECTORS", bad);
-                }
-                if let Some(root) = disc_root {
-                    let s = root.to_string_lossy();
-                    if let Some(ch) = s.chars().next() {
-                        c.env("MRPLAYER_CD_DRIVE", format!("{ch}:"));
+                if use_safedisc_shim {
+                    if let Some(iso) = &spec.iso_path {
+                        c.env("MRPLAYER_CD_IMAGE", iso);
                     }
+                    if let Some(bad) = &spec.bad_sectors {
+                        c.env("MRPLAYER_CD_BAD_SECTORS", bad);
+                    }
+                    if let Some(root) = disc_root {
+                        let s = root.to_string_lossy();
+                        if let Some(ch) = s.chars().next() {
+                            c.env("MRPLAYER_CD_DRIVE", format!("{ch}:"));
+                        }
+                    }
+                }
+                if let Some(dgv_dir) = &dgvoodoo_redirect {
+                    c.env("MRPLAYER_DGVOODOO_DIR", dgv_dir);
                 }
                 c
             }
             Err(e) => {
-                push_log(logs, LogKind::Warn, format!("SafeDisc shim unavailable ({e}); launching directly."));
+                push_log(logs, LogKind::Warn, format!("Compatibility shim unavailable ({e}); launching directly."));
                 let mut c = Command::new(exe);
                 c.args(extra_args);
                 c
@@ -686,17 +700,26 @@ fn wait_while_dir_active(dir: &Path, cancelled: &Arc<AtomicBool>) {
     }
 }
 
+enum DgVoodooState {
+    Inactive,
+    LocalDir,
+    RedirectDir(PathBuf),
+}
+
 /// Applies or cleanly removes Mr. Player's dgVoodoo 2 DLLs so toggling dgVoodoo OFF actually clears stale DLLs!
-/// Returns `true` if dgVoodoo 2 is active in `exe_dir` for this launch.
-fn sync_dgvoodoo_for_exe(exe_dir: &Path, spec: &VirtualIsoSpec, logs: &Arc<Mutex<Vec<LogLine>>>) -> bool {
+/// When the game is installed in a read-only folder (like `Program Files (x86)`), stages dgVoodoo 2 in a
+/// per-game user-writable folder so our 32-bit compatibility shim can redirect DirectX DLLs with no admin required.
+fn sync_dgvoodoo_for_exe(exe_dir: &Path, spec: &VirtualIsoSpec, logs: &Arc<Mutex<Vec<LogLine>>>) -> DgVoodooState {
     let has_modern_native_renderer = ["OpenGLDrv.dll", "D3D11Drv.dll", "VulkanDrv.dll", "XOpenGLDrv.dll"]
         .iter()
         .any(|f| exe_dir.join(f).is_file());
     if has_modern_native_renderer {
-        return false;
+        return DgVoodooState::Inactive;
     }
 
-    let backup_dir = player_windows_state_dir(&spec.slug).join("dgvoodoo-disabled");
+    let state_dir = player_windows_state_dir(&spec.slug);
+    let backup_dir = state_dir.join("dgvoodoo-disabled");
+    let dgv_dlls = ["DDraw.dll", "D3DImm.dll", "D3D8.dll", "D3D9.dll"];
     let dgv_files = ["DDraw.dll", "D3DImm.dll", "D3D8.dll", "D3D9.dll", "dgVoodoo.conf"];
 
     if spec.use_dgvoodoo {
@@ -716,7 +739,7 @@ fn sync_dgvoodoo_for_exe(exe_dir: &Path, spec: &VirtualIsoSpec, logs: &Arc<Mutex
             } else if let Some(root) = &spec.dgvoodoo_root {
                 let x86 = root.join("MS").join("x86");
                 if x86.is_dir() {
-                    for dll in ["DDraw.dll", "D3DImm.dll", "D3D8.dll", "D3D9.dll"] {
+                    for dll in dgv_dlls {
                         let src = x86.join(dll);
                         let dst = exe_dir.join(dll);
                         if src.is_file() && !dst.exists() {
@@ -735,9 +758,39 @@ fn sync_dgvoodoo_for_exe(exe_dir: &Path, spec: &VirtualIsoSpec, logs: &Arc<Mutex
             } else {
                 push_log(logs, LogKind::Info, "dgVoodoo 2 wrapper active for this session.".into());
             }
-            return true;
+            return DgVoodooState::LocalDir;
         }
-        false
+
+        // Read-only install dir (e.g. Program Files (x86)): stage dgVoodoo 2 in user AppData and redirect!
+        if let Some(root) = &spec.dgvoodoo_root {
+            let x86 = root.join("MS").join("x86");
+            if x86.is_dir() {
+                let stage = state_dir.join("dgvoodoo");
+                if std::fs::create_dir_all(&stage).is_ok() {
+                    let mut staged = 0usize;
+                    for dll in dgv_dlls {
+                        let src = x86.join(dll);
+                        let dst = stage.join(dll);
+                        if src.is_file() {
+                            let same = dst.is_file()
+                                && src.metadata().ok().map(|m| m.len()) == dst.metadata().ok().map(|m| m.len());
+                            if same || std::fs::copy(&src, &dst).is_ok() {
+                                staged += 1;
+                            }
+                        }
+                    }
+                    if staged > 0 && std::fs::write(stage.join("dgVoodoo.conf"), &spec.dgvoodoo_conf).is_ok() {
+                        push_log(
+                            logs,
+                            LogKind::Info,
+                            "Game folder is read-only — dgVoodoo 2 staged in user-mode redirect folder (no admin required).".into(),
+                        );
+                        return DgVoodooState::RedirectDir(stage);
+                    }
+                }
+            }
+        }
+        DgVoodooState::Inactive
     } else {
         // Only remove DLLs if dgVoodoo.conf was written by Mr. Player!
         let conf_path = exe_dir.join("dgVoodoo.conf");
@@ -764,8 +817,29 @@ fn sync_dgvoodoo_for_exe(exe_dir: &Path, spec: &VirtualIsoSpec, logs: &Arc<Mutex
                 );
             }
         }
-        false
+        DgVoodooState::Inactive
     }
+}
+
+/// Returns true if `path` is a 32-bit x86 (i386) PE executable.
+fn is_pe32_exe(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut dos = [0u8; 64];
+    if f.read_exact(&mut dos).is_err() || &dos[0..2] != b"MZ" {
+        return false;
+    }
+    let pe_off = u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]) as u64;
+    if f.seek(SeekFrom::Start(pe_off)).is_err() {
+        return false;
+    }
+    let mut hdr = [0u8; 6];
+    if f.read_exact(&mut hdr).is_err() || &hdr[0..4] != b"PE\0\0" {
+        return false;
+    }
+    u16::from_le_bytes([hdr[4], hdr[5]]) == 0x014C
 }
 
 fn ensure_safedisc_shim_files() -> Result<(PathBuf, PathBuf), String> {

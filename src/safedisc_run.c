@@ -11,6 +11,25 @@
 
 #pragma comment(lib, "shell32.lib")
 
+static void inject_dll(HANDLE hproc, const wchar_t *path) {
+    if (!path || !path[0]) return;
+    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return;
+    SIZE_T bytes = (wcslen(path) + 1) * sizeof(wchar_t);
+    void *remote = VirtualAllocEx(hproc, NULL, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!remote) return;
+    if (WriteProcessMemory(hproc, remote, path, bytes, NULL)) {
+        FARPROC llw = GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW");
+        if (llw) {
+            HANDLE rt = CreateRemoteThread(hproc, NULL, 0, (LPTHREAD_START_ROUTINE)llw, remote, 0, NULL);
+            if (rt) {
+                WaitForSingleObject(rt, 10000);
+                CloseHandle(rt);
+            }
+        }
+    }
+    VirtualFreeEx(hproc, remote, 0, MEM_RELEASE);
+}
+
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nShowCmd) {
     (void)hInst;
     (void)hPrev;
@@ -46,19 +65,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nSho
         return (int)(err ? err : 1);
     }
 
-    SIZE_T bytes = (wcslen(dll_path) + 1) * sizeof(wchar_t);
-    void *remote = VirtualAllocEx(pi.hProcess, NULL, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (remote && WriteProcessMemory(pi.hProcess, remote, dll_path, bytes, NULL)) {
-        FARPROC llw = GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW");
-        if (llw) {
-            HANDLE rt = CreateRemoteThread(pi.hProcess, NULL, 0, (LPTHREAD_START_ROUTINE)llw, remote, 0, NULL);
-            if (rt) {
-                WaitForSingleObject(rt, 10000);
-                CloseHandle(rt);
-            }
-        }
-        VirtualFreeEx(pi.hProcess, remote, 0, MEM_RELEASE);
-    }
+    inject_dll(pi.hProcess, dll_path);
 
     ResumeThread(pi.hThread);
     WaitForSingleObject(pi.hProcess, INFINITE);

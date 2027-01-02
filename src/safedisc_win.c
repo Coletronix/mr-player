@@ -48,12 +48,15 @@ typedef struct { uint32_t first; uint32_t last; } BadRange;
 static HMODULE g_self = NULL;
 static wchar_t g_self_path[MAX_PATH];
 static wchar_t g_iso_path[MAX_PATH];
+static wchar_t g_dgvoodoo_dir[MAX_PATH];
 static wchar_t g_cd_drive_upper = 0; /* e.g. L'D' or L'F' */
 static uint32_t g_total_sectors = 0;
 static BadRange *g_bad = NULL;
 static size_t g_bad_count = 0;
 static CRITICAL_SECTION g_lock;
 static LONG g_hooks_installed = 0;
+static LONG g_dgv_preloaded = 0;
+static int g_is_helper_proc = 0;
 static HANDLE g_log_file = INVALID_HANDLE_VALUE;
 
 #define MAX_TRACKED 32
@@ -97,6 +100,19 @@ static void load_config(void) {
     if (GetEnvironmentVariableW(L"MRPLAYER_CD_LOG", log_path, MAX_PATH) > 0) {
         g_log_file = CreateFileW(log_path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                  NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    }
+
+    if (GetEnvironmentVariableW(L"MRPLAYER_DGVOODOO_DIR", g_dgvoodoo_dir, MAX_PATH) == 0) {
+        g_dgvoodoo_dir[0] = 0;
+    }
+
+    wchar_t exe_path[MAX_PATH];
+    if (GetModuleFileNameW(NULL, exe_path, MAX_PATH) > 0) {
+        const wchar_t *p = exe_path;
+        for (const wchar_t *q = exe_path; *q; q++) {
+            if (*q == L'\\' || *q == L'/') p = q + 1;
+        }
+        if (_wcsicmp(p, L"clokspl.exe") == 0) g_is_helper_proc = 1;
     }
 
     wchar_t drive_env[16];
@@ -602,10 +618,94 @@ static int is_cd_device_w(const wchar_t *s) {
     return 0;
 }
 
+static const wchar_t *basename_w(const wchar_t *s) {
+    if (!s) return L"";
+    const wchar_t *p = s;
+    for (const wchar_t *q = s; *q; q++) {
+        if (*q == L'\\' || *q == L'/') p = q + 1;
+    }
+    return p;
+}
+
+static const char *basename_a(const char *s) {
+    if (!s) return "";
+    const char *p = s;
+    for (const char *q = s; *q; q++) {
+        if (*q == '\\' || *q == '/') p = q + 1;
+    }
+    return p;
+}
+
+static int path_starts_with_dgv_w(const wchar_t *s) {
+    if (!s || !g_dgvoodoo_dir[0]) return 0;
+    size_t len = wcslen(g_dgvoodoo_dir);
+    return _wcsnicmp(s, g_dgvoodoo_dir, len) == 0 && (s[len] == L'\\' || s[len] == L'/');
+}
+
+static int resolve_dgvoodoo_dll_w(const wchar_t *name, wchar_t *out, size_t out_cap) {
+    if (!name || !g_dgvoodoo_dir[0] || path_starts_with_dgv_w(name)) return 0;
+    const wchar_t *base = basename_w(name);
+    const wchar_t *canon = NULL;
+    if (_wcsicmp(base, L"ddraw.dll") == 0 || _wcsicmp(base, L"ddraw") == 0) canon = L"DDraw.dll";
+    else if (_wcsicmp(base, L"d3dimm.dll") == 0 || _wcsicmp(base, L"d3dimm") == 0) canon = L"D3DImm.dll";
+    else if (_wcsicmp(base, L"d3d8.dll") == 0 || _wcsicmp(base, L"d3d8") == 0) canon = L"D3D8.dll";
+    else if (_wcsicmp(base, L"d3d9.dll") == 0 || _wcsicmp(base, L"d3d9") == 0) canon = L"D3D9.dll";
+    if (!canon) return 0;
+    _snwprintf(out, out_cap, L"%s\\%s", g_dgvoodoo_dir, canon);
+    out[out_cap - 1] = 0;
+    return GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES;
+}
+
+static int resolve_dgvoodoo_dll_a(const char *name, wchar_t *out, size_t out_cap) {
+    if (!name || !g_dgvoodoo_dir[0]) return 0;
+    wchar_t wbuf[MAX_PATH];
+    if (MultiByteToWideChar(CP_ACP, 0, name, -1, wbuf, MAX_PATH) <= 0) return 0;
+    return resolve_dgvoodoo_dll_w(wbuf, out, out_cap);
+}
+
+static int resolve_dgvoodoo_conf_w(const wchar_t *name, wchar_t *out, size_t out_cap) {
+    if (!name || !g_dgvoodoo_dir[0] || path_starts_with_dgv_w(name)) return 0;
+    const wchar_t *base = basename_w(name);
+    if (_wcsicmp(base, L"dgVoodoo.conf") != 0) return 0;
+    _snwprintf(out, out_cap, L"%s\\dgVoodoo.conf", g_dgvoodoo_dir);
+    out[out_cap - 1] = 0;
+    return GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES;
+}
+
+static int resolve_dgvoodoo_conf_a(const char *name, wchar_t *out, size_t out_cap) {
+    if (!name || !g_dgvoodoo_dir[0]) return 0;
+    const char *base = basename_a(name);
+    if (_stricmp(base, "dgVoodoo.conf") != 0) return 0;
+    wchar_t wbuf[MAX_PATH];
+    if (MultiByteToWideChar(CP_ACP, 0, name, -1, wbuf, MAX_PATH) <= 0) return 0;
+    return resolve_dgvoodoo_conf_w(wbuf, out, out_cap);
+}
+
+static void ensure_dgvoodoo_preloaded(void) {
+    if (!g_dgvoodoo_dir[0] || g_is_helper_proc) return;
+    if (InterlockedCompareExchange(&g_dgv_preloaded, 1, 0) != 0) return;
+    static const wchar_t *const dlls[] = { L"D3DImm.dll", L"DDraw.dll" };
+    for (int i = 0; i < 2; i++) {
+        wchar_t full[MAX_PATH];
+        _snwprintf(full, MAX_PATH, L"%s\\%s", g_dgvoodoo_dir, dlls[i]);
+        full[MAX_PATH - 1] = 0;
+        if (GetFileAttributesW(full) != INVALID_FILE_ATTRIBUTES) {
+            HMODULE hm = orig_LoadLibraryW(full);
+            log_msg("[pid=%lu] preloaded dgVoodoo %ls -> %p", GetCurrentProcessId(), dlls[i], hm);
+        }
+    }
+}
+
 static HMODULE WINAPI hook_LoadLibraryA(LPCSTR name) {
     if (ends_with_ci_a(name, "drvmgt.dll")) {
         log_msg("LoadLibraryA(%s) -> returning self shim", name);
         return g_self;
+    }
+    ensure_dgvoodoo_preloaded();
+    wchar_t redir[MAX_PATH];
+    if (resolve_dgvoodoo_dll_a(name, redir, MAX_PATH)) {
+        log_msg("LoadLibraryA(%s) -> dgVoodoo redirect", name);
+        return orig_LoadLibraryW(redir);
     }
     return orig_LoadLibraryA(name);
 }
@@ -615,6 +715,12 @@ static HMODULE WINAPI hook_LoadLibraryW(LPCWSTR name) {
         log_msg("LoadLibraryW(drvmgt.dll) -> returning self shim");
         return g_self;
     }
+    ensure_dgvoodoo_preloaded();
+    wchar_t redir[MAX_PATH];
+    if (resolve_dgvoodoo_dll_w(name, redir, MAX_PATH)) {
+        log_msg("LoadLibraryW -> dgVoodoo redirect");
+        return orig_LoadLibraryW(redir);
+    }
     return orig_LoadLibraryW(name);
 }
 
@@ -623,6 +729,12 @@ static HMODULE WINAPI hook_LoadLibraryExA(LPCSTR name, HANDLE f, DWORD flags) {
         log_msg("LoadLibraryExA(%s) -> returning self shim", name);
         return g_self;
     }
+    ensure_dgvoodoo_preloaded();
+    wchar_t redir[MAX_PATH];
+    if (resolve_dgvoodoo_dll_a(name, redir, MAX_PATH)) {
+        log_msg("LoadLibraryExA(%s) -> dgVoodoo redirect", name);
+        return orig_LoadLibraryExW(redir, f, flags & ~0x00000800u);
+    }
     return orig_LoadLibraryExA(name, f, flags);
 }
 
@@ -630,6 +742,12 @@ static HMODULE WINAPI hook_LoadLibraryExW(LPCWSTR name, HANDLE f, DWORD flags) {
     if (ends_with_ci_w(name, L"drvmgt.dll")) {
         log_msg("LoadLibraryExW(drvmgt.dll) -> returning self shim");
         return g_self;
+    }
+    ensure_dgvoodoo_preloaded();
+    wchar_t redir[MAX_PATH];
+    if (resolve_dgvoodoo_dll_w(name, redir, MAX_PATH)) {
+        log_msg("LoadLibraryExW -> dgVoodoo redirect");
+        return orig_LoadLibraryExW(redir, f, flags & ~0x00000800u);
     }
     return orig_LoadLibraryExW(name, f, flags);
 }
@@ -654,12 +772,22 @@ static HANDLE open_virtual_cd(void) {
 static HANDLE WINAPI hook_CreateFileA(LPCSTR name, DWORD acc, DWORD sh, LPSECURITY_ATTRIBUTES sa, DWORD disp, DWORD fl, HANDLE tmpl) {
     if (is_secdrv_a(name)) return open_secdrv_dummy();
     if (is_cd_device_a(name)) return open_virtual_cd();
+    wchar_t conf[MAX_PATH];
+    if (resolve_dgvoodoo_conf_a(name, conf, MAX_PATH)) {
+        log_msg("CreateFileA(dgVoodoo.conf) -> redirected");
+        return orig_CreateFileW(conf, acc, sh, sa, disp, fl, tmpl);
+    }
     return orig_CreateFileA(name, acc, sh, sa, disp, fl, tmpl);
 }
 
 static HANDLE WINAPI hook_CreateFileW(LPCWSTR name, DWORD acc, DWORD sh, LPSECURITY_ATTRIBUTES sa, DWORD disp, DWORD fl, HANDLE tmpl) {
     if (is_secdrv_w(name)) return open_secdrv_dummy();
     if (is_cd_device_w(name)) return open_virtual_cd();
+    wchar_t conf[MAX_PATH];
+    if (resolve_dgvoodoo_conf_w(name, conf, MAX_PATH)) {
+        log_msg("CreateFileW(dgVoodoo.conf) -> redirected");
+        return orig_CreateFileW(conf, acc, sh, sa, disp, fl, tmpl);
+    }
     return orig_CreateFileW(name, acc, sh, sa, disp, fl, tmpl);
 }
 
@@ -833,12 +961,13 @@ static NTSTATUS NTAPI hook_NtDeviceIoControlFile(
     return orig_NtDeviceIoControlFile(h, ev, apc, apc_ctx, iosb, code, in_buf, in_len, out_buf, out_len);
 }
 
-static void inject_into_child(HANDLE hproc) {
-    if (!g_self_path[0]) return;
-    SIZE_T bytes = (wcslen(g_self_path) + 1) * sizeof(wchar_t);
+static void inject_remote_dll(HANDLE hproc, const wchar_t *dll_path) {
+    if (!dll_path || !dll_path[0]) return;
+    if (GetFileAttributesW(dll_path) == INVALID_FILE_ATTRIBUTES) return;
+    SIZE_T bytes = (wcslen(dll_path) + 1) * sizeof(wchar_t);
     void *remote = VirtualAllocEx(hproc, NULL, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!remote) return;
-    if (WriteProcessMemory(hproc, remote, g_self_path, bytes, NULL)) {
+    if (WriteProcessMemory(hproc, remote, dll_path, bytes, NULL)) {
         FARPROC llw = GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW");
         if (llw) {
             HANDLE rt = CreateRemoteThread(hproc, NULL, 0, (LPTHREAD_START_ROUTINE)llw, remote, 0, NULL);
@@ -849,6 +978,10 @@ static void inject_into_child(HANDLE hproc) {
         }
     }
     VirtualFreeEx(hproc, remote, 0, MEM_RELEASE);
+}
+
+static void inject_into_child(HANDLE hproc) {
+    inject_remote_dll(hproc, g_self_path);
 }
 
 static BOOL WINAPI hook_CreateProcessA(
