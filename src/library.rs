@@ -275,7 +275,7 @@ pub fn find_by_name(games: &[GameEntry], name: &str) -> Option<usize> {
 
 /// Loads a single Mr. Ripper game folder (with `game.json`, or fallback detection).
 pub fn load_game_dir(dir: &Path) -> Option<GameEntry> {
-    let manifest = if let Some(Some(mut m)) = read_manifest(dir) {
+    let mut manifest = if let Some(Some(mut m)) = read_manifest(dir) {
         if m.title.trim().is_empty() {
             m.title = folder_title(dir);
         }
@@ -324,6 +324,17 @@ pub fn load_game_dir(dir: &Path) -> Option<GameEntry> {
     };
 
     let has_disc_dir = dir.join(manifest.disc_dir.as_deref().unwrap_or("disc")).is_dir();
+    // An image without a description: the disc itself says what it starts.
+    if manifest.platform == GamePlatform::WindowsPc
+        && manifest.installer.is_none()
+        && manifest.executable.is_none()
+        && let Some(mut disc) = iso_path.as_ref().and_then(|p| crate::iso::Iso::open(p).ok())
+    {
+        manifest.installer = disc.start_program();
+        if manifest.volume_label.is_empty() {
+            manifest.volume_label.clone_from(&disc.label);
+        }
+    }
     let (wine_prefix, installed_exe) = find_wine_state(dir, &manifest.slug);
     #[cfg(not(windows))]
     let (installed_exe, installed_args, copy_protected) = match &wine_prefix {

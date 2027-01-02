@@ -702,7 +702,7 @@ fn files_tab(app: &mut App, ui: &mut Ui, idx: usize) {
         for disc in &g.more_discs {
             detail(ui, &format!("Disc {}", disc.number), &disc.iso.file_name().unwrap_or_default().to_string_lossy());
         }
-        detail(ui, "Extracted disc/", if g.has_disc_dir { "Present (mount-free)" } else { "Not extracted (uses ISO)" });
+        detail(ui, "Extracted disc/", if g.has_disc_dir { "Present (mount-free)" } else { "Not extracted (copied from the image when needed)" });
         if let Some(installer) = &g.manifest.installer {
             detail(ui, "Installer", installer);
         }

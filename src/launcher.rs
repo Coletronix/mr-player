@@ -167,7 +167,7 @@ pub struct WineTweaks {
 pub fn needs_install(game: &GameEntry, profile: &LaunchProfile) -> bool {
     cfg!(not(windows))
         && matches!(game.manifest.platform, GamePlatform::WindowsPc | GamePlatform::Generic)
-        && game.has_disc_dir
+        && (game.has_disc_dir || game.iso_path.is_some())
         && game.installed_exe.is_none()
         && game.manifest.installer.is_some()
         && profile.custom_exe.as_deref().is_none_or(|s| s.trim().is_empty())
@@ -328,16 +328,21 @@ fn build_windows_plan(
             .clone()
             .unwrap_or_else(|| crate::wine::new_prefix_path(&game.dir, game.slug()));
         let drive_c = prefix.join("drive_c");
-        let disc_dir = game
-            .has_disc_dir
-            .then(|| game.dir.join(game.manifest.disc_dir.as_deref().unwrap_or("disc")));
+        // A rip without the disc's files still has them in its image.
+        let unpack = !game.has_disc_dir
+            && game.iso_path.as_ref().is_some_and(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("iso")));
+        let disc_dir = if unpack {
+            Some(crate::iso::unpack_dir(&crate::wine::record_root(&prefix), game.slug()))
+        } else {
+            game.has_disc_dir.then(|| game.dir.join(game.manifest.disc_dir.as_deref().unwrap_or("disc")))
+        };
         let mut tweaks = WineTweaks {
             wine_bin: wine.clone(),
             prefix: prefix.clone(),
             title: game.title().to_owned(),
             disc_dir: disc_dir.clone(),
             iso_path: game.iso_path.clone(),
-            unpack: false,
+            unpack,
             safedisc: false,
             volume_label: game.manifest.volume_label.clone(),
             initial_version: game.manifest.win_compat.clone(),
@@ -1006,13 +1011,9 @@ fn generate_dosbox_conf(profile: &LaunchProfile, staging: bool, autoexec: &str) 
     )
 }
 
-/// Gets a prefix ready: creates it if needed, inserts the disc, applies settings and installs
-/// what the game lacks. Leaves nothing running, because Wine's background processes stay on the
-/// display they started on and would clash with a game that starts on Gamescope's.
+/// Fills the folder behind drive D: from the disc image, once.
 #[cfg(not(windows))]
-fn prepare_prefix(tweaks: &WineTweaks, logs: &Arc<Mutex<Vec<LogLine>>>) -> Result<(), String> {
-    use std::time::Duration;
-    let (wine, prefix) = (&tweaks.wine_bin, &tweaks.prefix);
+fn unpack_disc(tweaks: &WineTweaks, logs: &Arc<Mutex<Vec<LogLine>>>) -> Result<(), String> {
     if tweaks.unpack
         && let (Some(iso), Some(folder)) = (&tweaks.iso_path, &tweaks.disc_dir)
         && !folder.is_dir()
@@ -1024,6 +1025,17 @@ fn prepare_prefix(tweaks: &WineTweaks, logs: &Arc<Mutex<Vec<LogLine>>>) -> Resul
         crate::iso::Iso::open(iso)?.unpack(&partial)?;
         std::fs::rename(&partial, folder).map_err(|e| format!("Could not create {}: {e}", folder.display()))?;
     }
+    Ok(())
+}
+
+/// Gets a prefix ready: creates it if needed, inserts the disc, applies settings and installs
+/// what the game lacks. Leaves nothing running, because Wine's background processes stay on the
+/// display they started on and would clash with a game that starts on Gamescope's.
+#[cfg(not(windows))]
+fn prepare_prefix(tweaks: &WineTweaks, logs: &Arc<Mutex<Vec<LogLine>>>) -> Result<(), String> {
+    use std::time::Duration;
+    let (wine, prefix) = (&tweaks.wine_bin, &tweaks.prefix);
+    unpack_disc(tweaks, logs)?;
     if !prefix.join("drive_c/windows").is_dir() {
         push_log(logs, LogKind::Info, "Creating the game's Wine prefix (first run only)…".into());
         crate::wine::create_prefix(wine, prefix, &tweaks.initial_version)?;
@@ -1685,6 +1697,24 @@ mod tests {
         assert_eq!((tweaks.iso_path, tweaks.volume_label.as_str()), (Some(iso), "GAME_CD2"));
         game.installed_exe = None;
         assert!(build_plan(&game, &LaunchProfile::default(), &tools, LaunchMode::MoreDisc(0)).is_err());
+        std::fs::remove_dir_all(&game.dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_rip_with_only_an_image_is_unpacked() {
+        let (mut game, tools) = installed_game("iso-only");
+        (game.has_disc_dir, game.installed_exe) = (false, None);
+        let profile = LaunchProfile::default();
+        assert!(!needs_install(&game, &profile));
+        game.iso_path = Some(game.dir.join("Game.iso"));
+        std::fs::write(game.iso_path.as_ref().unwrap(), crate::iso::tests::sample("GAME")).unwrap();
+        assert!(needs_install(&game, &profile));
+        let plan = build_plan(&game, &profile, &tools, LaunchMode::Install).unwrap();
+        assert_eq!(plan.args, [r"D:\Sub\Setup.exe"]);
+        let tweaks = plan.wine_reg_tweaks.unwrap();
+        unpack_disc(&tweaks, &Default::default()).unwrap();
+        assert!(tweaks.disc_dir.unwrap().join("MAPS/A.UNR").is_file());
         std::fs::remove_dir_all(&game.dir).unwrap();
     }
 
