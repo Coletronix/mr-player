@@ -9,7 +9,7 @@ A modern showcase game launcher for raw `.iso` disc images and **Mr. Ripper** ga
   - Pure-Rust ISO9660 & console disc inspector reads the volume label, platform, `autorun.inf`, installer/executable candidates, SafeDisc copy-protection markers, and embedded `.ico` disc icon directly out of the raw `.iso`.
   - Still automatically integrates with **Mr. Ripper** (`settings.json` library path and optional `window.json` theme/accent/zoom sync).
 - **Built-In Virtual CD-ROM & Optional VM Runtimes:**
-  - **Windows 11 Virtual CD Runner & Built-in SafeDisc Shim:** Mounts raw `.iso` files natively inside Mr. Player, tracks the full process tree (including InstallShield installers and autorun launcher stubs) so the virtual CD never unmounts prematurely, auto-discovers newly installed executables, runs classic **SafeDisc** discs in user mode without admin privileges or `secdrv.sys` when paired with `bad-sectors.txt`, cleanly applies/removes **dgVoodoo 2** DLLs and stale Windows compatibility shims, and arms **Magpie** fullscreen fallback when installed.
+  - **Windows 11 Virtual CD Runner, SafeDisc Shim & User-Mode dgVoodoo 2:** Mounts raw `.iso` files natively inside Mr. Player, tracks the full process tree (including InstallShield installers and autorun launcher stubs) so the virtual CD never unmounts prematurely, auto-discovers newly installed executables, runs classic **SafeDisc** discs in user mode without admin privileges or `secdrv.sys` when paired with `bad-sectors.txt`, applies/removes **dgVoodoo 2** DLLs (including automatic user-mode DLL redirection for read-only `Program Files (x86)` installs with no admin required), clears stale Windows compatibility shims, and arms **Magpie** fullscreen fallback when dgVoodoo 2 is inactive.
   - **Optional Per-Game VM / Retro PC Runtimes:** Switch stubborn Win98/XP or SafeDisc (`secdrv.sys`) discs to **VirtualBox VM** (auto-detects your VMs and attaches/ejects the raw `.iso` automatically), **DOSBox-X** (DOS or Win95/98 HDD images), **86Box**, or **QEMU**.
   - **Linux:** **Gamescope** (AMD FSR 1.0, NVIDIA NIS, Integer, Nearest, Linear + sharpness), **vkBasalt** shaders, **MangoHud** overlay, Feral GameMode, Wine prefix management, and SafeDisc virtual CD support.
   - **DOS & Consoles:** Auto-detects DOSBox-Staging/DOSBox-X/DOSBox, DuckStation, PCSX2, PPSSPP, Dolphin (with EFB upscaling, MSAA, AF, and widescreen hack), and RetroArch.
@@ -34,7 +34,7 @@ cargo build --release
 ```
 
 Optional Windows 11 enhancements (auto-detected in **Settings → Runtimes & Tools**):
-- **dgVoodoo 2** — extract to `C:\dgVoodoo2` for forced HD resolution, MSAA, and 16x AF on classic DirectX 1–9 games.
+- **dgVoodoo 2** — extract to `C:\dgVoodoo2` or `%LOCALAPPDATA%\Programs\dgVoodoo2` for forced HD resolution, MSAA, 16x AF, and 1999 VRAM clamping on classic DirectX 1–9 games (works automatically even for games installed in read-only `Program Files (x86)` folders).
 - **Magpie** (`winget install Blinue.Magpie`) — automatic window-level FSR/NIS/integer/CRT fullscreen upscaling.
 - **VirtualBox** (`winget install Oracle.VirtualBox`), **DOSBox-X** (`winget install joncampbell123.DOSBox-X`), **86Box** (`winget install 86Box.86Box`), **QEMU** — optional VM runtimes for Win98/XP & SafeDisc discs.
 - **DOSBox-Staging**, **Dolphin**, **PPSSPP**, **PCSX2**, **DuckStation**, **RetroArch**.
