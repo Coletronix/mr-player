@@ -91,8 +91,10 @@ impl Iso {
     /// Copies everything on the disc into `dest`.
     #[cfg_attr(windows, allow(dead_code))]
     pub fn unpack(&mut self, dest: &Path) -> Result<(), String> {
-        let mut waiting = vec![(self.root.clone(), dest.to_path_buf(), 0)];
-        while let Some((folder, path, depth)) = waiting.pop() {
+        let mut waiting = vec![(self.root.clone(), dest.to_path_buf())];
+        // In a damaged image a folder can hold itself, which would fill the disk.
+        let mut seen = std::collections::BTreeSet::from([self.root.sector]);
+        while let Some((folder, path)) = waiting.pop() {
             std::fs::create_dir_all(&path).map_err(|e| format!("Could not create {}: {e}", path.display()))?;
             for entry in self.list(&folder)? {
                 // A name from the image must not lead out of the folder.
@@ -101,8 +103,8 @@ impl Iso {
                 }
                 let target = path.join(&entry.name);
                 if entry.folder {
-                    if depth < 32 {
-                        waiting.push((entry, target, depth + 1));
+                    if seen.insert(entry.sector) {
+                        waiting.push((entry, target));
                     }
                     continue;
                 }
@@ -236,6 +238,20 @@ pub(crate) mod tests {
         assert!(Iso::open(&path).unwrap().unpack(&dir.join("out")).unwrap_err().contains("incomplete"));
         std::fs::write(&path, b"no").unwrap();
         assert!(Iso::open(&path).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_holds_itself_is_copied_once() {
+        let dir = std::env::temp_dir().join(format!("mr-player-iso-loop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut image = sample("GAME");
+        // MAPS leads back to the top folder.
+        let at = image.windows(4).position(|name| name == b"MAPS").unwrap() - 33;
+        image[at + 2] = 20;
+        std::fs::write(dir.join("a.iso"), image).unwrap();
+        Iso::open(&dir.join("a.iso")).unwrap().unpack(&dir.join("out")).unwrap();
+        assert!(dir.join("out/AUTORUN.INF").is_file() && !dir.join("out/MAPS/MAPS").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
