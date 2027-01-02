@@ -348,6 +348,15 @@ fn only_folder_windows(programs: &[String]) -> bool {
     folder_open
 }
 
+/// Gives the prefix an empty floppy drive, which every PC had when these games were new. LEGO
+/// Chess finds no CD drive on a PC without drive A:.
+pub fn add_floppy_drive(prefix: &Path) {
+    let link = prefix.join("dosdevices/a:");
+    if !link.is_symlink() && std::fs::create_dir_all(prefix.join("floppy")).is_ok() {
+        let _ = std::os::unix::fs::symlink("../floppy", link);
+    }
+}
+
 /// Creates the prefix. Its Desktop, Documents and so on are real folders rather than links to
 /// the user's own, so installers leave no files there and saves stay with the game.
 pub fn create_prefix(wine: &Path, prefix: &Path, windows_version: &str) -> Result<(), String> {
@@ -603,6 +612,16 @@ mod tests {
         assert!(only_folder_windows(&list(&[services[0], services[1], window])));
         let second_stage = r"C:\users\me\Temp\_INS5576._MP.exe";
         assert!(!only_folder_windows(&list(&[services[0], window, second_stage])));
+    }
+
+    #[test]
+    fn floppy_drive_is_an_empty_folder() {
+        let prefix = temp_prefix("floppy");
+        std::fs::create_dir_all(prefix.join("dosdevices")).unwrap();
+        add_floppy_drive(&prefix);
+        add_floppy_drive(&prefix);
+        assert_eq!(std::fs::read_dir(prefix.join("dosdevices/a:")).unwrap().count(), 0);
+        std::fs::remove_dir_all(prefix).unwrap();
     }
 
     #[test]
