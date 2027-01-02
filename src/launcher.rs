@@ -1022,7 +1022,14 @@ fn unpack_disc(tweaks: &WineTweaks, logs: &Arc<Mutex<Vec<LogLine>>>) -> Result<(
         // Under another name until it is whole, so an interrupted copy is not taken for the disc.
         let partial = folder.with_extension("partial");
         let _ = std::fs::remove_dir_all(&partial);
-        crate::iso::Iso::open(iso)?.unpack(&partial)?;
+        let mut disc = crate::iso::Iso::open(iso)?;
+        // An installed game would otherwise copy half a disc again at every start.
+        if tweaks.game_exe.is_some() && !disc.is_whole() {
+            return Err("The disc image is cut short, so its files were not copied.".into());
+        }
+        disc.unpack(&partial).inspect_err(|_| {
+            let _ = std::fs::remove_dir_all(&partial);
+        })?;
         std::fs::rename(&partial, folder).map_err(|e| format!("Could not create {}: {e}", folder.display()))?;
     }
     Ok(())
@@ -1035,7 +1042,13 @@ fn unpack_disc(tweaks: &WineTweaks, logs: &Arc<Mutex<Vec<LogLine>>>) -> Result<(
 fn prepare_prefix(tweaks: &WineTweaks, logs: &Arc<Mutex<Vec<LogLine>>>) -> Result<(), String> {
     use std::time::Duration;
     let (wine, prefix) = (&tweaks.wine_bin, &tweaks.prefix);
-    unpack_disc(tweaks, logs)?;
+    if let Err(e) = unpack_disc(tweaks, logs) {
+        // An installed game may well run without its disc; an installer is on it.
+        if tweaks.game_exe.is_none() {
+            return Err(e);
+        }
+        push_log(logs, LogKind::Warn, format!("{e} The game may ask for its disc."));
+    }
     if !prefix.join("drive_c/windows").is_dir() {
         push_log(logs, LogKind::Info, "Creating the game's Wine prefix (first run only)…".into());
         crate::wine::create_prefix(wine, prefix, &tweaks.initial_version)?;
@@ -1715,6 +1728,30 @@ mod tests {
         let tweaks = plan.wine_reg_tweaks.unwrap();
         unpack_disc(&tweaks, &Default::default()).unwrap();
         assert!(tweaks.disc_dir.unwrap().join("MAPS/A.UNR").is_file());
+        std::fs::remove_dir_all(&game.dir).unwrap();
+    }
+
+    /// Such a game ran before Mr. Player unpacked images, so a bad image must not stop it now.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_installed_game_starts_although_its_image_is_damaged() {
+        let (mut game, mut tools) = installed_game("damaged-iso");
+        tools.wine = Some("/nonexistent/wine".into());
+        game.has_disc_dir = false;
+        std::fs::create_dir_all(game.dir.join("prefix/drive_c/windows")).unwrap();
+        let iso = game.dir.join("Game.iso");
+        game.iso_path = Some(iso.clone());
+        for image in [&crate::iso::tests::sample("GAME")[..23 * 2048], b"not a disc"] {
+            std::fs::write(&iso, image).unwrap();
+            let logs = Arc::new(Mutex::new(Vec::new()));
+            let prepare = |mode| prepare_prefix(build_plan(&game, &LaunchProfile::default(), &tools, mode).unwrap().wine_reg_tweaks.as_ref().unwrap(), &logs);
+            assert_eq!(prepare(LaunchMode::Play), Ok(()));
+            assert!(logs.lock().unwrap().iter().any(|l| l.kind == LogKind::Warn && l.text.contains("may ask for its disc")));
+            game.manifest.installer = Some("Setup.exe".into());
+            assert!(prepare_prefix(build_plan(&game, &LaunchProfile::default(), &tools, LaunchMode::Install).unwrap().wine_reg_tweaks.as_ref().unwrap(), &logs).is_err());
+            let left = std::fs::read_dir(game.dir.join("discs")).map_or(0, |entries| entries.count());
+            assert_eq!(left, 0, "half a copy stays");
+        }
         std::fs::remove_dir_all(&game.dir).unwrap();
     }
 
