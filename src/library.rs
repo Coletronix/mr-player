@@ -805,7 +805,7 @@ mod tests {
             ("disc/Demos/CHESS/SETUP.EXE", ""),
         ]);
         let game = load_game_dir(&dir).unwrap();
-        assert_eq!(game.manifest.disc_dir.as_deref(), Some("disc/Demos/CHESS"));
+        assert_eq!(game.manifest.disc_dir.map(|d| d.replace('\\', "/")).as_deref(), Some("disc/Demos/CHESS"));
         assert_eq!(game.manifest.installer.as_deref(), Some("SETUP.EXE"));
         assert!(game.has_disc_dir);
 
