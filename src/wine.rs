@@ -390,11 +390,21 @@ const MEDIA_PLAYER_CLSID: [u8; 16] =
     [0x12, 0xF3, 0xD6, 0x22, 0xF6, 0xB0, 0xD0, 0x11, 0x94, 0xAB, 0x00, 0x80, 0xC7, 0x4C, 0x7E, 0x95];
 
 /// Whether the game plays video through the old Media Player control and the prefix lacks it.
-/// Such a game waits forever on a black screen for a film that never starts.
+/// Such a game waits forever on a black screen for a film that never starts. Games with
+/// Superscape's 3D control need something else that comes with it.
 pub fn lacks_media_player(prefix: &Path, exe: &Path) -> bool {
     let windows = prefix.join("drive_c/windows");
     let present = ["syswow64/msdxm.ocx", "system32/msdxm.ocx"].iter().any(|f| windows.join(f).is_file());
-    !present && file_contains(exe, &MEDIA_PLAYER_CLSID)
+    !present && (file_contains(exe, &MEDIA_PLAYER_CLSID) || uses_superscape(exe))
+}
+
+/// Whether the game shows its world with Superscape's 3D control. The control opens the world like
+/// a download and waits to be told that the last of it has arrived. Wine's own urlmon never says
+/// so; Microsoft's, which comes with the Media Player control, does.
+pub fn uses_superscape(exe: &Path) -> bool {
+    let mut controls = Vec::new();
+    exe.parent().into_iter().for_each(|dir| collect(dir, "ocx", 2, &mut controls));
+    controls.iter().any(|path| path.to_str().is_some_and(|p| stem(p).to_ascii_lowercase().starts_with("ss3d")))
 }
 
 /// Installs that control with winetricks, which checks the download against a known hash.
@@ -621,6 +631,17 @@ mod tests {
         add_floppy_drive(&prefix);
         add_floppy_drive(&prefix);
         assert_eq!(std::fs::read_dir(prefix.join("dosdevices/a:")).unwrap().count(), 0);
+        std::fs::remove_dir_all(prefix).unwrap();
+    }
+
+    #[test]
+    fn superscape_games_need_what_comes_with_the_media_player() {
+        let prefix = temp_prefix("superscape");
+        add(&prefix, "Game/Creator.exe", b"MZ");
+        let exe = prefix.join("drive_c/Game/Creator.exe");
+        assert!(!uses_superscape(&exe) && !lacks_media_player(&prefix, &exe));
+        add(&prefix, "Game/3D Control/ss3dlego.ocx", b"MZ");
+        assert!(uses_superscape(&exe) && lacks_media_player(&prefix, &exe));
         std::fs::remove_dir_all(prefix).unwrap();
     }
 

@@ -394,9 +394,14 @@ fn build_windows_plan(
                         profile.internal_height.max(240)
                     ));
                 }
+                let mut overrides = crate::wine::OVERRIDES.to_owned();
                 if profile.wine_disable_quartz == Some(true) {
-                    env.insert("WINEDLLOVERRIDES".into(), format!("{};quartz=d", crate::wine::OVERRIDES));
+                    overrides.push_str(";quartz=d");
                 }
+                if tweaks.game_exe.as_deref().is_some_and(crate::wine::uses_superscape) {
+                    overrides.push_str(";urlmon=n,b");
+                }
+                env.insert("WINEDLLOVERRIDES".into(), overrides);
                 args.push(exe);
                 if custom.is_none() {
                     args.extend(split_args(&game.installed_args));
@@ -1566,6 +1571,9 @@ mod tests {
         };
         let plan = build_plan(&game, &skip, &tools, LaunchMode::Play).unwrap();
         assert_eq!(plan.env["WINEDLLOVERRIDES"], "winemenubuilder.exe=d;quartz=d;ddraw=n,b");
+        std::fs::write(game.dir.join("prefix/drive_c/Program Files/Game/SS3DLEGO.OCX"), b"MZ").unwrap();
+        let plan = build_plan(&game, &LaunchProfile::default(), &tools, LaunchMode::Play).unwrap();
+        assert_eq!(plan.env["WINEDLLOVERRIDES"], "winemenubuilder.exe=d;urlmon=n,b");
         std::fs::remove_dir_all(&game.dir).unwrap();
     }
 
